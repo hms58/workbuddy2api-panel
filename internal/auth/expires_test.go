@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -9,15 +10,15 @@ import (
 // 官方写 expiresAt 为**毫秒**，本仓内部按 Unix 秒。不归一会让到期时间落到公元
 // 58800 年 → NeedsRefresh 恒 false → token 永不刷新 → 到期后账号静默 401。
 func TestParseNormalizesOfficialCLIExpiresAt(t *testing.T) {
-	// 取自真实官方凭据文件（2026-10-24，www.codebuddy.ai）。
-	const cliMillis = 1795254516410
-	wantSec := int64(cliMillis / 1000)
+	// 模拟官方凭据：28 天后到期，毫秒制（尾数不为 0 以覆盖换算）。
+	cliMillis := time.Now().Add(28*24*time.Hour).Unix()*1000 + 410
+	wantSec := cliMillis / 1000
 
-	raw := []byte(`{
+	raw := []byte(fmt.Sprintf(`{
 		"account": {"uid":"204af49d-0208-4ed9-a36d-35dfcbbec818","nickname":"misakano7545","uin":"450701993596"},
-		"auth": {"accessToken":"at","refreshToken":"rt","expiresAt":1795254516410,
+		"auth": {"accessToken":"at","refreshToken":"rt","expiresAt":%d,
 		         "domain":"www.codebuddy.ai","tokenType":"Bearer","expiresIn":2418995}
-	}`)
+	}`, cliMillis))
 	a, err := Parse(raw)
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
