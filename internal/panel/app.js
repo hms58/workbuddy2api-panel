@@ -1792,8 +1792,9 @@ bindClick('btnNtSave', async () => {
   const b = $('btnNtSave');
   b.disabled = true; b.textContent = '保存中…';
   try {
-    await saveNotify();
-    toast('通知配置已保存并立即生效', 'ok');
+    const r = await saveNotify();
+    const savedPath = r && r.notify && r.notify.path ? '：' + r.notify.path : '';
+    toast('通知配置已保存并立即生效' + savedPath, 'ok');
     await loadNotify();
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
   finally { b.disabled = false; b.textContent = '保存通知配置'; }

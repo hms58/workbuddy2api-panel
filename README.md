@@ -532,7 +532,7 @@ curl -s http://localhost:7863/v1/messages \
 - 每个渠道有独立**开关**（`enabled`，缺省视为开启）：关掉后即使 URL 还在也不推送，URL 与密钥保留，重新打开即恢复；配置了多个渠道时，每个渠道各收到一条。
 - 钉钉 `secret` 对应机器人「加签」；用关键词模式时留空即可（URL 原样发出）。
 - 环境变量：`WB2A_NOTIFY_DINGTALK_URL` / `WB2A_NOTIFY_DINGTALK_SECRET` / `WB2A_NOTIFY_WECOM_URL`（优先于文件，且视同启用）。
-- 「新任务」按账号记住已见 `task_code`（`data/task-seen.json`），**首次见到某账号只记录不提醒**；面板保存即时生效，手工改文件则下次启动生效。
+- 「新任务」按账号记住已见 `task_code`（`data/task-seen.json`），**首次见到某账号只记录不提醒**；面板保存即时生效，手工改文件也会在下次事件检查时热加载（无需重启）。
 
 ## 核心行为语义
 

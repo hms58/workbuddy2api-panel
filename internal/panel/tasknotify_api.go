@@ -7,8 +7,11 @@ package panel
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
@@ -199,8 +202,15 @@ func (n *taskNotify) apply(req notifySaveRequest) error {
 	if err != nil {
 		return err
 	}
+	// 状态目录可能尚未创建（例如关闭了请求归档且还没有落盘过状态文件）：
+	// 与其它状态文件一致先确保父目录存在，避免页面保存报「目录不存在」。
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("创建通知配置目录 %s 失败: %w", dir, err)
+		}
+	}
 	if err := safefile.WriteKeep(path, append(raw, '\n'), 0o600); err != nil {
-		return err
+		return fmt.Errorf("写入通知配置 %s 失败: %w", path, err)
 	}
 	n.reload()
 	return nil

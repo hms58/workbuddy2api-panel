@@ -131,12 +131,33 @@ type taskNotify struct {
 	targets []notifyTarget
 	newTask bool
 	claims  bool
+	// cfgStamp 上次加载 notify.json 时的文件指纹：启动后手工改文件也能热生效，
+	// 避免面板 GET 直接读到新文件、运行期却仍用旧目标（看起来像文件无效）。
+	cfgStamp notifyFileStamp
 
 	seen       map[string]seenAccount
 	seenLoaded bool
 
 	pending []claimNotice
 	timer   *time.Timer
+}
+
+// notifyFileStamp notify.json 的轻量指纹（不存在 / 修改时间 / 大小）。
+type notifyFileStamp struct {
+	exists  bool
+	modTime time.Time
+	size    int64
+}
+
+func notifyConfigStamp(path string) notifyFileStamp {
+	if path == "" {
+		return notifyFileStamp{}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return notifyFileStamp{}
+	}
+	return notifyFileStamp{exists: true, modTime: fi.ModTime(), size: fi.Size()}
 }
 
 // 按目录复用实例：生产只有一个归档目录，测试用 t.TempDir() 各自隔离。
@@ -198,6 +219,9 @@ func (n *taskNotify) reloadLocked() {
 	n.targets = nil
 	n.newTask, n.claims = true, true
 
+	// 指纹要在读内容之前取：读取期间文件若被原子替换，下次检查会再 reload
+	// （宁可多热载一次，也不能留下「新文件 + 旧指纹」导致长期不生效）。
+	n.cfgStamp = notifyConfigStamp(n.configPath())
 	f, _ := n.loadFile()
 	dingURL := strings.TrimSpace(f.DingTalk.URL)
 	dingSecret := strings.TrimSpace(f.DingTalk.Secret)
@@ -234,13 +258,20 @@ func (n *taskNotify) reloadLocked() {
 	}
 }
 
+func (n *taskNotify) configPath() string {
+	if n.dir == "" {
+		return ""
+	}
+	return filepath.Join(n.dir, notifyConfigFile)
+}
+
 // loadFile 读 notify.json（不存在 = 空配置，不算错误）。返回配置与文件路径。
 func (n *taskNotify) loadFile() (notifyFile, string) {
 	var f notifyFile
-	if n.dir == "" {
+	path := n.configPath()
+	if path == "" {
 		return f, ""
 	}
-	path := filepath.Join(n.dir, notifyConfigFile)
 	raw, err := safefile.Read(path, nil)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -256,6 +287,13 @@ func (n *taskNotify) loadFile() (notifyFile, string) {
 
 func (n *taskNotify) ensureLoadedLocked() {
 	if !n.loaded {
+		n.reloadLocked()
+		return
+	}
+	if n.dir == "" {
+		return
+	}
+	if notifyConfigStamp(n.configPath()) != n.cfgStamp {
 		n.reloadLocked()
 	}
 }

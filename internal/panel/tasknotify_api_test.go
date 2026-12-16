@@ -125,6 +125,56 @@ func TestNotifySaveSemantics(t *testing.T) {
 	}
 }
 
+// 状态目录尚不存在时（关闭请求归档 / 尚未落过状态文件）保存也要自动建目录并写出 notify.json。
+func TestNotifySaveCreatesMissingDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "nested", "state")
+	p := newNotifyPanel(t, dir)
+	body := `{"dingtalk":{"enabled":true,"url":"https://oapi.dingtalk.com/robot/send?access_token=nested1234"}}`
+	if rec := notifyCall(t, p, "POST", "/panel/api/notify", body); rec.Code != 200 {
+		t.Fatalf("save = %d %s", rec.Code, rec.Body.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, notifyConfigFile))
+	if err != nil {
+		t.Fatalf("notify.json 未生成: %v", err)
+	}
+	if !strings.Contains(string(raw), "nested1234") {
+		t.Fatalf("notify.json 内容不对: %s", raw)
+	}
+}
+
+// 手工修改 notify.json 也要在运行期热生效（不必重启或再从页面保存一次）。
+func TestNotifyManualEditHotReload(t *testing.T) {
+	t.Setenv("WB2A_NOTIFY_DINGTALK_URL", "")
+	t.Setenv("WB2A_NOTIFY_WECOM_URL", "")
+	dir := t.TempDir()
+	n := taskNotifierFor(dir)
+	if n.enabled() {
+		t.Fatal("初始无配置不应 enabled")
+	}
+	path := filepath.Join(dir, notifyConfigFile)
+	write := func(body string) {
+		t.Helper()
+		// 原子替换并保证 mtime/size 变化，绕开文件系统时间戳粒度。
+		tmp := path + ".new"
+		if err := os.WriteFile(tmp, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"dingtalk":{"url":"https://oapi.dingtalk.com/robot/send?access_token=manual1"}}`)
+	if !n.enabled() {
+		t.Fatal("手工写入 notify.json 后应热生效")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if n.enabled() {
+		t.Fatal("删除 notify.json 后应热失效")
+	}
+}
+
 // 「发送测试消息」必须真发到 webhook，并把失败原因回给前端。
 func TestNotifyTestEndpoint(t *testing.T) {
 	rec := &hookRecorder{}
