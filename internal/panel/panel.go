@@ -11,6 +11,7 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -29,6 +30,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/credithist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/httpauth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
+	"github.com/misakano7545/workbuddy2api-panel/internal/modelgroup"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
@@ -116,7 +118,19 @@ type Config struct {
 	// 与 internal/server 注入的是**同一个实例**：面板改策略、请求路径按同一份策略
 	// 判定，两处各建一个就会出现「页面说还能跑、请求已经被拦」。
 	// nil = 未启用（四个 model_limits 端点统一返回 503）。
+
 	ModelLimits *ratelimit.Tracker
+
+	// GroupSet 模型组集合（nil = 未启用「模型组」菜单，接口返回 501）。
+	GroupSet func() *modelgroup.GroupSet
+	// GroupCache 模型组可用性缓存（nil = 不显示探活时刻）。
+	GroupCache func() *modelgroup.Cache
+	// ModelGroupOpts 模型组全局参数（已补齐缺省）。
+	ModelGroupOpts *modelgroup.Options
+	// SaveModelGroups 保存组配置（由 main 注入：改 config → 落盘 → livecfg.Store）。
+	SaveModelGroups func([]modelgroup.GroupConfig, modelgroup.Options) error
+	// SniffModelGroups 手动触发一轮嗅探（面板「立即嗅探全部」）。
+	SniffModelGroups func(ctx context.Context) (probed, recovered int, err error)
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -196,6 +210,9 @@ type Panel struct {
 	// notifier 排程轮次结束后的汇总通知出口（main 装配期注入 alerting webhook；
 	// nil = 只落面板日志）。装配期设定、运行期只读，不需要锁。
 	notifier func(string)
+	// growthClaimMode 成长任务领奖模式（0 = manual，1 = auto）。热生效：面板保存配置
+	// 与启动装配都调 SetGrowthClaimMode，运行期只读。
+	growthClaimMode atomic.Int64
 
 	// campaignMu 活动查询与领奖同一时刻只跑一轮（campaign.go）。
 	campaignMu sync.Mutex
@@ -207,6 +224,12 @@ type Panel struct {
 	campaignCode   campaignCodeEntry
 	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
 	taskLive liveCache
+
+	// accountTaskListMap 成长任务批量轮次的任务列表缓存：uid → 两口径列表
+	// （growthclaim.go 的 taskListWrap）。批量开始时预取（ListALLTasks），
+	// 轮内 taskByCode / ListTasks / ListTasksMP 全部读缓存，轮末 clearAccountTaskList 清除。
+	accountTaskListMap map[string]taskListWrap
+	accountTaskListMu  sync.Mutex
 }
 
 // SetGrowthConcurrency 设置排程轮次的账号间并发（1-4；<=0 视为默认 1）。面板保存配置时热改。
@@ -287,7 +310,7 @@ func New(cfg Config) *Panel {
 		cfg:     cfg,
 		mux:     http.NewServeMux(),
 		started: time.Now(),
-		logs:    NewRing(500),
+		logs:    NewRing(taskLogCapacity),
 		logins:  map[string]loginSession{},
 		// 热重载（issue #199）：默认 2 次连续缺席才删；间隔由 main 按 config 注入。
 		reloadDeleteConfirm: 2,
@@ -396,8 +419,17 @@ func (p *Panel) routes() {
 	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
 	p.mux.HandleFunc("GET /panel/api/usage/conversations", p.usageConversations)
 	p.mux.HandleFunc("GET /panel/api/model_probes", p.modelProbes)
+	// 模型组：读写组配置 + 成员运行态（状态取自 ModelLockView，与「模型锁池」同源）。
+	p.mux.HandleFunc("GET /panel/api/model_groups", p.modelGroupsGet)
+	p.mux.HandleFunc("POST /panel/api/model_groups", p.modelGroupsPost)
+	// 「立即嗅探全部」：跑一轮与定时嗅探完全相同的逻辑（含频率上限）。
+	p.mux.HandleFunc("POST /panel/api/model_groups/sniff", p.modelGroupsSniff)
 	p.mux.HandleFunc("GET /panel/api/config", p.getConfig)
 	p.mux.HandleFunc("POST /panel/api/config", p.saveConfig)
+	// 任务通知（钉钉/企业微信）配置：独立文件，实现见 tasknotify_api.go。
+	p.mux.HandleFunc("GET /panel/api/notify", p.getNotifyConfig)
+	p.mux.HandleFunc("POST /panel/api/notify", p.saveNotifyConfig)
+	p.mux.HandleFunc("POST /panel/api/notify/test", p.testNotify)
 	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
 	p.mux.HandleFunc("GET /panel/api/agent_config", p.agentConfig)
 	p.mux.HandleFunc("POST /panel/api/model_hidden", p.setModelHidden)
@@ -407,6 +439,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("POST /panel/api/update/install", p.installUpdate)
 	// 更新通道探测（issue #198）：分别探版本元数据与资产下载两条路。
 	p.mux.HandleFunc("POST /panel/api/update/probe", p.probeUpdate)
+	// 成长任务人工领取（growthclaim.go）：完成与领奖拆两步后，领奖走面板按钮。
+	p.growthClaimRoutes()
 }
 
 // publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。

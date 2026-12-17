@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/modelgroup"
 )
 
 // Snapshot 一次读取的不可变配置视图。
@@ -79,6 +81,15 @@ type Snapshot struct {
 	// IPBlacklist 入站 IP 黑名单（config security.ip_blacklist，issue #244）。
 	// 已归一化为前缀列表；零值 = 不拦。
 	IPBlacklist IPBlacklist
+		// ModelGroupSet 模型组集合（已编译：成员已排序、realm/bare 与 window 已解析，
+	// 内含 lastOK 运行态）。nil = 无组，`group:` 请求返回 400，其余流量零影响。
+	//
+	// 为什么直接放 *GroupSet 而不是 []Group：lastOK（上次可用成员）存在 GroupSet 里，
+	// 快照整体替换时对象一起替换，天然复用同一实例 —— 若放切片、由读方每次
+	// NewGroupSet(...)，「上次可用成员优先」会永远失效。
+	ModelGroupSet *modelgroup.GroupSet
+	// ModelGroupOpts 模型组全局参数（已补齐缺省）。
+	ModelGroupOpts modelgroup.Options
 }
 
 // ModelRoute 一条模型路由：客户端发的裸模型名匹配 Match（只认 * / ? 通配，大小写

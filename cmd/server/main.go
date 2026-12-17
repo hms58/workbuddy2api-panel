@@ -28,6 +28,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/balance"
 	"github.com/misakano7545/workbuddy2api-panel/internal/credithist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
+	"github.com/misakano7545/workbuddy2api-panel/internal/modelgroup"
 	"github.com/misakano7545/workbuddy2api-panel/internal/panel"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
@@ -78,6 +79,76 @@ func insecureKeyWarning(listen, apiKey string) string {
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
 func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
+
+// compileModelGroups 把配置里的组定义编译成运行时形态并包成 GroupSet。
+//
+// 非法条目在 Compile 内部丢弃（不阻断启动）：一份配置里写错一个成员
+// 不该让整个网关起不来。返回 nil 表示「无组」，与键缺席等价。
+func compileModelGroups(cfg *Config) *modelgroup.GroupSet {
+	groups, opts := modelgroup.Compile(cfg.Pool.ModelGroups, cfg.ModelGroupOpts)
+	if len(groups) == 0 {
+		return nil
+	}
+	for _, g := range groups {
+		log.Printf("[modelgroup] 组 %q 已加载：%d 成员，启用=%v", g.ID, len(g.Members), g.Enabled)
+	}
+	return modelgroup.NewGroupSet(groups, opts)
+}
+
+// modelGroupOptionsFrom 把运行时参数写回配置形态（面板保存时用）。
+func modelGroupOptionsFrom(o modelgroup.Options) ModelGroupOptions {
+	t, f := true, false
+	prefer, sniff := &t, &f
+	if !o.PreferLastOK {
+		prefer = &f
+	}
+	if o.SniffEnabled {
+		sniff = &t
+	}
+	return ModelGroupOptions{
+		PreferLastOK:  prefer,
+		SniffEnabled:  sniff,
+		SniffInterval: o.SniffInterval.String(),
+		SniffMinUntil: o.SniffMinUntil.String(),
+		SniffMinGap:   o.SniffMinGap.String(),
+	}
+}
+
+// saveModelGroups 保存组配置：读盘上原始 JSON → 只覆盖 pool.model_groups 与
+// pool.model_group 两个键 → 原子落盘 → 重建 live 快照。
+func saveModelGroups(path string, live *livecfg.Holder, groups []modelgroup.GroupConfig, opts modelgroup.Options) error {
+	oldRaw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read current config: %w", err)
+	}
+	var root map[string]any
+	if err := json.Unmarshal(oldRaw, &root); err != nil {
+		return fmt.Errorf("parse current config: %w", err)
+	}
+	poolMap, _ := root["pool"].(map[string]any)
+	if poolMap == nil {
+		poolMap = map[string]any{}
+		root["pool"] = poolMap
+	}
+	poolMap["model_groups"] = groups
+	poolMap["model_group"] = modelGroupOptionsFrom(opts)
+	out, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	if err := safefile.WriteKeep(path, out, 0o600); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	cur, err := Load(path)
+	if err != nil {
+		return fmt.Errorf("reload config: %w", err)
+	}
+	snap := live.Load()
+	snap.ModelGroupSet = compileModelGroups(cur)
+	snap.ModelGroupOpts = cur.ModelGroupOpts
+	live.Store(snap)
+	return nil
+}
 
 // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
 // usage.json（用量记录）与 output_probes.json（模型上限探测）共用本规则。
@@ -512,6 +583,9 @@ func main() {
 		ThinkingClientPriority: cfg.Thinking.ClientPriority,
 		ThinkingOverrideScope:  cfg.Thinking.OverrideScope,
 		ThinkingModelDefaults:  cfg.Thinking.ModelDefaults,
+		// 模型组：组集合直接从编译产物取（含 lastOK 运行态）。
+		ModelGroupSet:  compileModelGroups(cfg),
+		ModelGroupOpts: cfg.ModelGroupOpts,
 	})
 	// 用量记录器：与 state 文件同目录，随 state_file 配置一起搬移。
 	// datapath 由 state 文件路径推出，避免再加一个配置项。
@@ -574,6 +648,10 @@ func main() {
 	log.Printf("[credithist] 积分历史已启用: %s", stateSibling(cfg.StateFile, "credit-history.json"))
 
 	updateManager := updater.New(appVersion, appRepository, *cfgPath, updateSettingsFrom(cfg))
+	// 模型组可用性缓存：gw（路由）与面板（探活时刻）共用同一实例。
+	mgCache := &modelgroup.Cache{}
+	// mgSniffer 由下方（live 快照装配后）赋值；面板「立即嗅探」通过它跑一轮。
+	var mgSniffer *modelgroup.Sniffer
 	var pn *panel.Panel
 	pn = panel.New(panel.Config{
 		Pool:       p,
@@ -588,6 +666,21 @@ func main() {
 		ModelLimits: modelLimits,
 		// 余额趋势采样记录器：nil 时该视图返回 501。
 		Balance: bal,
+		// 模型组：组集合与缓存都读运行期实例（与 gw 共用同一份，lastOK 才能累积）。
+		GroupSet:   func() *modelgroup.GroupSet { return live.Load().ModelGroupSet },
+		GroupCache: func() *modelgroup.Cache { return mgCache },
+		SaveModelGroups: func(groups []modelgroup.GroupConfig, opts modelgroup.Options) error {
+			configSaveMu.Lock()
+			defer configSaveMu.Unlock()
+			return saveModelGroups(*cfgPath, live, groups, opts)
+		},
+		SniffModelGroups: func(ctx context.Context) (int, int, error) {
+			if mgSniffer == nil {
+				return 0, 0, errors.New("sniffer not started")
+			}
+			probed, recovered := mgSniffer.RunOnceNow(ctx, time.Now())
+			return probed, recovered, nil
+		},
 		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时 /panel/api/tasks 返回 501。
 		Tasks: taskHist,
 		// 主动配额扫描：nil 时视图降级为「未启用」，手动触发返回 501。
@@ -677,6 +770,7 @@ func main() {
 	sch.SetGrowthRunner(pn.RunGrowthQueueNow)
 	sch.SetSweepRunner(pn.RunTaskSweepNow)
 	pn.SetGrowthConcurrency(cfg.Schedule.GrowthConcurrency)
+	pn.SetGrowthClaimMode(cfg.Schedule.GrowthClaimMode)
 
 	var auditLog *server.AuditLog
 	if cfg.Admin.AuditEnabled {
@@ -775,6 +869,19 @@ func main() {
 	}()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)
+	// 模型组：组集合直接从 live 快照取（快照里放的就是 *GroupSet）。
+	mgGroups := func() *modelgroup.GroupSet { return live.Load().ModelGroupSet }
+	gw.SetGroups(mgGroups)
+	gw.SetCache(mgCache)
+	// 嗅探器无条件创建：定时循环是否启动由 sniff_enabled 决定，但面板的
+	// 「立即嗅探全部」需要一个可用实例（手动触发不受总开关约束）。
+	{
+		snap := live.Load()
+		mgSniffer = modelgroup.NewSniffer(mgCache, mgGroups, server.NewMemberProber(p, up), snap.ModelGroupOpts)
+		if snap.ModelGroupSet != nil && snap.ModelGroupOpts.SniffEnabled {
+			mgSniffer.Start(ctx)
+		}
+	}
 	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
 	// 删文件也会在连续 N 次扫描确认后出池。面板「刷新」按钮之外还提供
 	// POST /panel/api/accounts/reload 给脚本用；间隔 0s 时只保留手动接口。
@@ -1206,6 +1313,9 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ThinkingOverrideScope:  newCfg.Thinking.OverrideScope,
 		ThinkingModelDefaults:  newCfg.Thinking.ModelDefaults,
 		ModelFallback:          newCfg.Pool.ModelFallback,
+		// 模型组：必须用**编译后**的组（realm/bare 已解析、成员已排序）。
+		ModelGroupSet:  compileModelGroups(newCfg),
+		ModelGroupOpts: newCfg.ModelGroupOpts,
 	})
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	if up.ProxyPool != nil {
@@ -1280,6 +1390,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	sch.SetMakeupCardsPerRound(newCfg.Schedule.MakeupCardsPerRound)
 	if pn != nil {
 		pn.SetGrowthConcurrency(newCfg.Schedule.GrowthConcurrency) // 排程轮次并发热生效
+		pn.SetGrowthClaimMode(newCfg.Schedule.GrowthClaimMode)     // 领奖方式热生效
 	}
 	if gw != nil {
 		gw.SetBudgetLimit(newCfg.Budget.DailyCreditLimit)

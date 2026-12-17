@@ -21,6 +21,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/httpauth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
+	"github.com/misakano7545/workbuddy2api-panel/internal/modelgroup"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/prompt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
@@ -61,6 +62,12 @@ type Config struct {
 	// 前缀均可），value = 6004 限流时改用的等价模型。空/nil = 不降级（老行为）。
 	// 只对 6004 模型级限流生效；降级不写持久状态，冷却到期自动回原模型。
 	ModelFallback func() map[string]string
+
+	// Groups 模型组集合（读 live 快照，支持热更）。nil = 未启用组功能。
+	Groups func() *modelgroup.GroupSet
+
+	// Cache 模型组可用性缓存（nil = 不缓存，每次请求逐成员真实尝试）。
+	Cache *modelgroup.Cache
 
 	// ModelLimits 模型限流映射 tracker（可选；nil = 未启用，全部判定与降级链跳过，
 	// 老行为逐字节不变）。与面板注入的是同一个实例：本地强制用的策略就是面板上
@@ -1041,6 +1048,24 @@ func (h *Handler) modelList() []map[string]any {
 	// 出图模型（目录里被 tag 剔掉的 text-to-image / image-to-image）：对话列表照旧不含它们，
 	// 这里以 image_generation=true 单列——客户端据此发现可用的出图模型名，不会误发对话。
 	out = append(out, h.generationModelEntries()...)
+	// 模型组：以虚拟模型名 group:<id> 暴露，客户端在模型选择器里可见。
+	// 停用的组不列出（点名也返回 400）；hidden 对组名同样生效。
+	if gs := h.groupSet(); gs != nil {
+		for _, g := range gs.All() {
+			if !g.Enabled {
+				continue
+			}
+			if h.hiddenModel("cn", groupPrefix+g.ID) {
+				continue
+			}
+			out = append(out, map[string]any{
+				"id":       groupPrefix + g.ID,
+				"object":   "model",
+				"created":  1753600000,
+				"owned_by": "model-group",
+			})
+		}
+	}
 	// 付费变体（ModelRateLimitCap.paidId）：官方客户端把付费档并进免费那一行，
 	// 所以它不在客户端菜单里；但网关用户可以显式点名它、按积分续跑（#310），
 	// 不列出来客户端就发现不了。与出图条目同形态：纯附加字段，不改既有条目。
@@ -1433,12 +1458,35 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	//     放弃的模型」反复记一遍、把真正被限流的等价模型当成健康（下一条请求立刻再撞
 	//     一次 6004，限流页也把额度记在错模型上）。降级目标本身没被上游拒绝前不会被
 	//     冷却——applyErrorPolicy 只在**收到错误之后**才调用。
+	// 模型组（group:<id>）：与 cn:/global: 并列的第三种点名方式。
+	var chain *chainState
+	if groupID, isGroup := splitGroupPrefix(peek.Model); isGroup {
+		plan, ok := h.groupPlan(groupID, time.Now())
+		if !ok {
+			writeOpenAIErrorHint(w, http.StatusBadRequest, "model_unavailable",
+				"model group \""+groupID+"\" has no usable member now (all disabled or out of their active window)", "")
+			return
+		}
+		chain = newChainState(groupID, plan)
+		if m, ok := chain.current(); ok {
+			realm, bareModel = m.Realm, m.Bare
+			chain.markCurrentTried()
+		}
+		modelEcho = peek.Model
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			obj["model"] = bareModel
+			if nb, merr := json.Marshal(obj); merr == nil {
+				body = nb
+			}
+		}
+	}
 	curModel := bareModel
 	// 裸名域偏好（issue #320）：客户端发的是裸名、别名/路由也没接管时，按
 	// models.bare_realm 重选域。默认档（空/cn）bareRealmRoute 原样返回 cn，行为零变化；
 	// 选出 global 时 realm 与粘性键都要跟上（见下方 stickyModel），出站 body 剥前缀后
 	// 上游只认裸名，不受影响。别名接管的目标自带域指向，偏好不再介入。
-	if bareFromClient && modelEcho == "" && !routed {
+	if bareFromClient && modelEcho == "" && !routed && chain == nil {
 		realm = h.bareRealmRoute(bareModel)
 	}
 	// poolQuotaPair：deepseek-v4.1-flash → deepseek-v4-flash 这一对额外要求「本域账号
@@ -1564,6 +1612,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// routeModel：映射请求显示真实路由名（别名 INFO 行已记录 客户端名 -> 真实名，
 	// 两行合看即全链路；流水行与账本/上游口径一致，运维排查不用做心算翻译）。
 	st := newChatStat(time.Now(), routeModel, peek.Stream, h.budget)
+	if chain != nil {
+		st.groupID = chain.groupID
+		st.usedModel = realm + ":" + bareModel
+	}
 	// 等上游首帧期间向客户端补 SSE 注释帧（见 upstream/headkeepalive.go）：大上下文 TTFB
 	// 可达 3~6 秒，而 StreamHint 首帧否决窗口内一个字节都不写，客户端会把它当
 	// 「连接僵死」自行放弃（线上实测四次零内容中断全落在 3.46~4.09s）。
@@ -1750,7 +1802,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 粘性闭包（realmAwareAvailableForModel）按模型名前缀分池，裸名会被解析成 cn
 	// 而从 CN 集合里分配，和实际出站域不符，每个请求都会「解绑 → 重绑」空转。
 	stickyModel := routeModel
-	if realm == "global" && stickyModel == bareModel {
+	if chain != nil {
+		if realm != "" {
+			stickyModel = realm + ":" + bareModel
+		} else {
+			stickyModel = bareModel
+		}
+	} else if realm == "global" && stickyModel == bareModel {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
@@ -2038,7 +2096,44 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		clear(tried)
 		return true
 	}
-	for i := 0; i < h.cfg.MaxRotate; i++ {
+	advanceMember := func(reason string) bool {
+		if chain == nil {
+			return false
+		}
+		chain.markCurrentTried()
+		if !chain.advance(time.Now()) {
+			return false
+		}
+		if m, ok := chain.current(); ok {
+			realm, bareModel = m.Realm, m.Bare
+		}
+		curModel = bareModel
+		st.usedModel = realm + ":" + bareModel
+		clear(tried)
+		accountTries = 0
+		accountBudgetSpent = false
+		busyWaited = false
+		queueWaited = false
+		slotWaited = false
+		releaseHeld()
+		var obj map[string]any
+		if json.Unmarshal(body, &obj) == nil {
+			obj["model"] = curModel
+			if nb, merr := json.Marshal(obj); merr == nil {
+				body = nb
+			}
+		}
+		log.Printf("model group %s: advance to %s:%s (%s)", chain.groupID, realm, bareModel, reason)
+		return true
+	}
+	rotateCap := h.cfg.MaxRotate
+	if chain != nil {
+		rotateCap = h.cfg.MaxRotate * len(chain.plan)
+		if rotateCap > 32 {
+			rotateCap = 32
+		}
+	}
+	for i := 0; i < rotateCap; i++ {
 		// 6004 处理顺序锚在原请求模型，不跟着降级后的 curModel 变：链上的目标模型
 		// 通常没有自己的顺序配置，跟着 curModel 查会退回默认 account_first，把已经
 		// 进入“先换模型”的请求半路改成“先换号”。整轮只认原模型 M 的策略。
@@ -2104,6 +2199,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			activeFallbackTried = fallbackTriedFor(acct.UID)
 		}
 		if acct == nil {
+			// 组请求：当前成员在该域已无号可服务 → 推进到下一个成员。
+			if chain != nil {
+				info := h.cfg.Pool.ServableFor(realm, curModel)
+				if info.Count == 0 {
+					h.markMemberLocked(chain.groupID, realm, curModel, info, time.Now())
+					if advanceMember("no account for previous member") {
+						continue
+					}
+				}
+			}
 			// ⭐ 模型降级兜底（20261021 补的真实缺口）：全池该模型都处于 6004 冷却时，
 			// PickExcludingForRealm 直接返回 nil —— 若只在上游返回 6004 后降级，这里会
 			// **先报 503、根本走不到降级**，恰好在最需要降级的场景（全池被限流）失效。
@@ -2456,6 +2561,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 
+				if chain != nil {
+					info := h.cfg.Pool.ServableFor(realm, curModel)
+					if info.Count == 0 {
+						h.markMemberLocked(chain.groupID, realm, curModel, info, time.Now())
+						if advanceMember("6004 on previous member, no servable account left") {
+							continue
+						}
+					} else {
+						if h.cfg.Cache != nil {
+							h.cfg.Cache.TouchUntil(realm, curModel, info.EarliestUnlock, info.Reason)
+						}
+						fail(acct.UID)
+						if !rotateBackoff(i, r.Context()) {
+							break
+						}
+						continue
+					}
+				}
+
 				if limitOrder == ratelimit.OrderModelFirst {
 					// 先换模型：同账号沿链换 T1/T2。v4.1→v4 这一对要先等全池
 					// 6004 冷却（poolQuotaPair），否则别的号还有免费窗口时不能
@@ -2586,6 +2710,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 原状态，让下游用自己的重试策略消化排队。
 			if kind == upstream.ErrUpstreamBusy {
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				if advanceMember("queue.full on previous member") {
+					continue
+				}
 				// 只释放租约，**不解绑会话粘性**：这是上游容量信号（账号无过错），换号会
 				// 丢掉账号级前缀缓存（issue #188：同号命中 97–99%、换号 0–12%）。保留绑定 →
 				// 客户端按 Retry-After 重试时仍回同一个号，缓存不重建；真换了号成功，
@@ -2696,6 +2823,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 				h.recordUpstreamLimitEvent(realm, acct.UID, curModel, source, code, string(respBody), resetAt)
 			}
+			if chain != nil && kind == upstream.ErrServer {
+				info := h.cfg.Pool.ServableFor(realm, curModel)
+				memberQuota := info.Count
+				if memberQuota > h.cfg.MaxRotate {
+					memberQuota = h.cfg.MaxRotate
+				}
+				if info.Count == 0 || len(triedFor(curModel)) >= memberQuota {
+					if advanceMember("upstream 5xx on previous member") {
+						continue
+					}
+				}
+			}
 			fail(acct.UID)
 			if kind == upstream.ErrSoftRate && upstream.IsModelRateLimit(string(respBody)) &&
 				!upstream.IsModelBusy(string(respBody)) && curModel == "deepseek-v4.1-flash" && tryPoolQuotaFallback(fallbackTo()) {
@@ -2730,6 +2869,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if stickAllowed && bindKey != "" && h.cfg.Session != nil {
 			h.cfg.Session.Bind(bindKey, acct.UID)
 		}
+		// 该成员成功服务了一次：标记可用 + 更新组的 lastOK（下次优先用它）。
+		h.noteMemberOK(chainGroupID(chain), realm, curModel)
 		if peek.Stream && !h.cfg.PseudoStream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK

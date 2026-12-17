@@ -77,6 +77,9 @@ type Event struct {
 	// 与实际在跑的「deepseek-v4.1-flash-sg」归为一类——两者计价/能力都不同，
 	// 归档与面板请求记录必须分开可辨。空 = 未降级。
 	ModelEff string `json:"model_eff,omitempty"`
+	// GroupModel 组请求专用：模型组的展示名，形如 "group:auto-flash/cn:deepseek-v4.1-flash"。
+	// 空 = 非组请求（前端直接显示 Model）。
+	GroupModel string `json:"group_model,omitempty"`
 	// Realm 实际服务本次请求的账号所在域（cn / global）。cn 与 global 有同名模型，
 	// 而 Model / ModelEff 常是不带域前缀的裸名：面板的模型可用性靠它区分
 	// 「这条成功流量属于哪个域的模型」，缺了它裸名只能两边都认。空 = 没选到账号。

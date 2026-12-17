@@ -96,6 +96,9 @@ type Ring struct {
 	wake    chan struct{} // 容量 1：有待落盘的内容
 	flushMu sync.Mutex    // 串行化落盘：队列按 FIFO 写，文件里的顺序就是入环顺序；旧快照不盖新的
 	loop    sync.Once
+
+	// 任务频道落盘去抖状态；逻辑全在 taskaudit.go（本仓定制，便于合并主干）。
+	persist *taskPersist
 }
 
 // SetLogStore 挂上按天落盘存储，并用它回填最近日志。
@@ -236,6 +239,14 @@ func (r *Ring) Flush() {
 	var tasks []LogEntry
 	if writeTasks {
 		r.taskDirty = false
+		if p := r.persist; p != nil {
+			if p.timer != nil {
+				p.timer.Stop()
+				p.timer = nil
+			}
+			p.dirty = false
+			p.since = time.Time{}
+		}
 		tasks = make([]LogEntry, 0, r.cap)
 		for _, entry := range r.entries {
 			if entry.Ch == ChTask {
@@ -301,11 +312,16 @@ func (r *Ring) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	if len(r.storeQ) > 0 || r.taskDirty {
+	if len(r.storeQ) > 0 {
 		select {
 		case r.wake <- struct{}{}:
 		default: // 已有一次待落盘，它会取到这些行
 		}
+	}
+	if r.taskDirty && r.taskArchive != "" {
+		// 任务频道快照（task-logs.json）去抖落盘（实现见 taskaudit.go）：
+		// 整份重写在任务行密集时是主要写放大。
+		r.scheduleTaskPersist()
 	}
 	return len(p), nil
 }

@@ -57,6 +57,7 @@
     "keepalive_enabled": true,
     "growth_enabled": true,
     "growth_concurrency": 1,
+    "growth_claim_mode": "manual",
     "jitter_minutes": 0,
     "account_spread_minutes": 0,
     "account_spread_min_gap_seconds": 0,
@@ -181,7 +182,15 @@
     "quota_scan_interval_minutes": 360,
     "quota_scan_batch": 4,
     "quota_scan_models": [],
-    "quota_scan_max_fails": 3
+    "quota_scan_max_fails": 3,
+    "model_groups": [],
+    "model_group": {
+      "prefer_last_ok": true,
+      "sniff_enabled": true,
+      "sniff_interval": "60s",
+      "sniff_min_until": "5m",
+      "sniff_min_gap": "10m"
+    }
   },
   "session_sticky": {
     "enabled": true,
