@@ -3,6 +3,7 @@ package upstream
 import (
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -271,7 +272,7 @@ func TestPrepareBodyOptRequestedVsEffectiveEffort(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			_, req, eff := prepareBodyOpt([]byte(c.body), false, true, c.efforts, defaults, nil, "", "", false)
+			_, req, eff := prepareBodyOpt([]byte(c.body), false, true, c.efforts, defaults, nil, "", nil, "", "", false, 0, "", "")
 			if req != c.wantReq {
 				t.Errorf("requested=%q want %q（客户端原始档位）", req, c.wantReq)
 			}
@@ -570,6 +571,52 @@ func TestNormalizeToolPatterns(t *testing.T) {
 		}
 	})
 
+	// issue #276：REA 6.9.0 的路径 pattern 是 JS 的 \u 转义形态
+	// （^[^\uD800-\uDFFF]*$）。上游按 RE2 解析没有 \u → 400/11129 整个 tools 被拒。
+	// 出站前译成等价的 \x{...}；译不动就丢掉这条 pattern（放宽一条正则好过整包工具作废）。
+	t.Run("js \\u escape translated to re2", func(t *testing.T) {
+		bs := string(byte(92))
+		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"path":{"type":"string","pattern":"^[^` + bs + bs + `uD800-` + bs + bs + `uDFFF]*$"}}}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "path", "pattern")
+		want := `^[^` + bs + `x{D800}-` + bs + `x{DFFF}]*$`
+		if got != want {
+			t.Fatalf("pattern = %q, want %q", got, want)
+		}
+		if _, err := regexp.Compile(got); err != nil {
+			t.Fatalf("译后的 pattern 必须能被 RE2 编译: %v", err)
+		}
+	})
+
+	// 对照：单层转义（JSON 里的 "\ud800"）在解码时就被 Go 换成 U+FFFD，出站时是一条
+	// 合法且可编译的 pattern——这条路径不需要任何修复，只是「为什么 REA 的 pattern
+	// 经本网关不会 11129」的机制证据（issue #276 回复里引用了它）。
+	t.Run("single-escaped surrogate already neutralized", func(t *testing.T) {
+		bs := string(byte(92))
+		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"path":{"type":"string","pattern":"^[^` + bs + `uD800-` + bs + `uDFFF]*$"}}}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "path", "pattern")
+		if got == "" || strings.Contains(got, bs+`u`) {
+			t.Fatalf("单层转义应被 JSON 解码正常化（不再是 \\u 字面量），得到 %q", got)
+		}
+		if _, err := regexp.Compile(got); err != nil {
+			t.Fatalf("正常化后的 pattern 必须可编译: %v", err)
+		}
+	})
+
+	t.Run("untranslatable pattern dropped", func(t *testing.T) {
+		bs := string(byte(92))
+		// 译完仍编不过（括号不配对）→ 丢掉 pattern，其余字段保留。
+		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"q":{"type":"string","pattern":"a` + bs + bs + `uD800("}}}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "q", "pattern"); got != "" {
+			t.Fatalf("编不过的 pattern 应被丢弃，得到 %q", got)
+		}
+		if got := lookupPattern(t, out, "tools", 0, "function", "parameters", "properties", "q", "type"); got != "string" {
+			t.Fatalf("sibling field disturbed: %q", got)
+		}
+	})
+
 	t.Run("nested anyOf items pattern normalized", func(t *testing.T) {
 		bs := string(byte(92))
 		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"anyOf":[{"properties":{"code":{"pattern":"x` + bs + bs + `_y"}}},{"type":"string"}]}}}]}` //nolint:lll
@@ -773,5 +820,176 @@ func TestPrepareBodyPrefixedModelUsesBareForCatalogAndEffort(t *testing.T) {
 	}
 	if effort != "high" {
 		t.Fatalf("effort = %q, want high", effort)
+	}
+}
+
+// TestNormalizeToolParameters11129 验证工具 schema 深度规整，彻底杜绝上游 11129 报错。
+// 覆盖：无参工具空参数补齐、缺失 parameters 补齐、嵌套 nil 元数据剥除、
+// Python 非标类型别名映射、required 异常清洗、数组 items tuple 解包。
+func TestNormalizeToolParameters11129(t *testing.T) {
+	t.Run("empty parameters inflated to object with empty properties", func(t *testing.T) {
+		body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tools := obj["tools"].([]any)
+		fn := tools[0].(map[string]any)["function"].(map[string]any)
+		params := fn["parameters"].(map[string]any)
+		if params["type"] != "object" {
+			t.Errorf("type = %v, want object", params["type"])
+		}
+		if _, ok := params["properties"].(map[string]any); !ok {
+			t.Errorf("properties not a map: %v", params["properties"])
+		}
+	})
+
+	t.Run("nil fields removed and python types normalized", func(t *testing.T) {
+		body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","description":null,"properties":{"name":{"type":"str","description":null},"count":{"type":"int"},"tags":{"type":"list","items":null},"meta":{"type":"dict","title":null}},"required":["name",null,""]}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tools := obj["tools"].([]any)
+		fn := tools[0].(map[string]any)["function"].(map[string]any)
+		params := fn["parameters"].(map[string]any)
+		if _, exists := params["description"]; exists {
+			t.Errorf("nil description should be removed")
+		}
+		props := params["properties"].(map[string]any)
+		nameProp := props["name"].(map[string]any)
+		if nameProp["type"] != "string" {
+			t.Errorf("name type = %v, want string", nameProp["type"])
+		}
+		if _, exists := nameProp["description"]; exists {
+			t.Errorf("nested nil description should be removed")
+		}
+		countProp := props["count"].(map[string]any)
+		if countProp["type"] != "integer" {
+			t.Errorf("count type = %v, want integer", countProp["type"])
+		}
+		tagsProp := props["tags"].(map[string]any)
+		if tagsProp["type"] != "array" {
+			t.Errorf("tags type = %v, want array", tagsProp["type"])
+		}
+		if _, exists := tagsProp["items"]; exists {
+			t.Errorf("nil items should be removed")
+		}
+		metaProp := props["meta"].(map[string]any)
+		if metaProp["type"] != "object" {
+			t.Errorf("meta type = %v, want object", metaProp["type"])
+		}
+		if _, exists := metaProp["title"]; exists {
+			t.Errorf("nil title should be removed")
+		}
+		req := params["required"].([]any)
+		if len(req) != 1 || req[0] != "name" {
+			t.Errorf("required = %v, want [name]", req)
+		}
+	})
+
+	t.Run("property named required is preserved in container", func(t *testing.T) {
+		body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"required":{"type":"boolean","description":"是否必需"},"other":{"type":"string"}}}}}]}`
+		out := string(PrepareBodyOpt([]byte(body), false))
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tools := obj["tools"].([]any)
+		fn := tools[0].(map[string]any)["function"].(map[string]any)
+		params := fn["parameters"].(map[string]any)
+		props := params["properties"].(map[string]any)
+		if _, exists := props["required"]; !exists {
+			t.Fatalf("property 'required' was erroneously removed from properties container: %v", props)
+		}
+		reqProp := props["required"].(map[string]any)
+		if reqProp["type"] != "boolean" {
+			t.Errorf("required.type = %v, want boolean", reqProp["type"])
+		}
+		if reqProp["description"] != "是否必需" {
+			t.Errorf("required.description = %v, want '是否必需'", reqProp["description"])
+		}
+	})
+
+	t.Run("tuple array items unpacked", func(t *testing.T) {
+		body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"list":{"type":"array","items":[{"type":"str"}]}}}}}]}`
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		tools := obj["tools"].([]any)
+		fn := tools[0].(map[string]any)["function"].(map[string]any)
+		params := fn["parameters"].(map[string]any)
+		props := params["properties"].(map[string]any)
+		listProp := props["list"].(map[string]any)
+		items, ok := listProp["items"].(map[string]any)
+		if !ok {
+			t.Fatalf("items not unpacked to map: %T", listProp["items"])
+		}
+		if items["type"] != "string" {
+			t.Errorf("items type = %v, want string", items["type"])
+		}
+	})
+}
+
+// TestNormalizeToolPatternsDropsNulCodePoint issue #333：pattern 里引用 NUL 码位时上游整包
+// 11133 拒收。丢掉这条 pattern（只放宽本地入参正则），其余字段不动；不含 NUL 的同类写法必须保留。
+func TestNormalizeToolPatternsDropsNulCodePoint(t *testing.T) {
+	patternOf := func(t *testing.T, out string) (string, bool) {
+		t.Helper()
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("out not json: %v", err)
+		}
+		props := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
+		s, ok := props["v"].(map[string]any)["pattern"].(string)
+		return s, ok
+	}
+	bs := string(byte(92))
+	cases := []struct {
+		name string
+		json string // 客户端 JSON 里的 pattern 原文（含 JSON 转义）
+		want bool   // 出站是否保留 pattern
+	}{
+		{"re2 nul braced", `^[^` + bs + bs + `x{0000}]*$`, false},
+		{"re2 nul hex", `^[^` + bs + bs + `x00]*$`, false},
+		{"js nul double escaped", `^[^` + bs + bs + `u0000]*$`, false},
+		{"js nul single escaped", `^[^` + bs + `u0000]*$`, false}, // 解码成裸 NUL 字节
+		{"caret notation kept", `^[^` + bs + bs + `^@]*$`, true},
+		{"non-nul hex class kept", `^[^` + bs + bs + `x41]*$`, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"v":{"type":"string","pattern":"` + c.json + `"}}}}}]}`
+			out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+			got, ok := patternOf(t, out)
+			if ok != c.want {
+				t.Fatalf("pattern kept = %v, want %v (got %q)", ok, c.want, got)
+			}
+			if c.want && got != `^[^`+bs+`^@]*$` && got != `^[^`+bs+`x41]*$` {
+				t.Fatalf("pattern disturbed: %q", got)
+			}
+		})
+	}
+}
+
+// TestPrepareBodyDropsClientOnlyFields hub 4b38c0b55 / 1ac984749：store 与
+// prompt_cache_retention 是 OpenAI 客户端侧提示，不改写清掉就原样发给上游。
+func TestPrepareBodyDropsClientOnlyFields(t *testing.T) {
+	in := `{"model":"deepseek-v4.1-flash","stream":false,"store":true,"prompt_cache_retention":"24h","messages":[{"role":"user","content":"hi"}]}`
+	var obj map[string]any
+	if err := json.Unmarshal(PrepareBodyOpt([]byte(in), false), &obj); err != nil {
+		t.Fatalf("out not json: %v", err)
+	}
+	for _, k := range []string{"store", "prompt_cache_retention"} {
+		if _, has := obj[k]; has {
+			t.Fatalf("%s 应被剔除，出站仍带: %v", k, obj[k])
+		}
+	}
+	if obj["model"] != "deepseek-v4.1-flash" || obj["messages"] == nil {
+		t.Fatalf("其余字段被误伤: %v", obj)
 	}
 }

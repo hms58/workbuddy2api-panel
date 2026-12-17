@@ -18,15 +18,18 @@ import (
 
 // ErrStat 单条「账号 × 错误类型」聚合行。
 type ErrStat struct {
-	Account string `json:"account"`          // 打印用的账号标签（logfmt.Label 的「昵称(uid8)」）；空 = 非账号级
-	Kind    string `json:"kind"`             // 人话类型
-	Code    string `json:"code,omitempty"`   // 上游业务码（6004/11102/12153…）
-	Model   string `json:"model,omitempty"`  // 相关模型
-	Count   int    `json:"count"`            // 累计次数
-	Last    string `json:"last,omitempty"`   // 最近一次时刻 HH:MM:SS
-	Sev     string `json:"sev"`              // bad | warn | info
-	Until   string `json:"until,omitempty"`  // 模型级限流的解除时刻（上游文案里的重置时间）
-	Sample  string `json:"sample,omitempty"` // 表格正文样本（截断，供一眼认出类别）
+	Account string `json:"account"`         // 打印用的账号标签（logfmt.Label 的「昵称(uid8)」）；空 = 非账号级
+	Kind    string `json:"kind"`            // 人话类型
+	Code    string `json:"code,omitempty"`  // 上游业务码（6004/11102/12153…）
+	Model   string `json:"model,omitempty"` // 相关模型
+	Count   int    `json:"count"`           // 累计次数
+	Last    string `json:"last,omitempty"`  // 最近一次时刻 HH:MM:SS
+	// LastUnix 与 Last 同一时刻的 unix 秒：面板「标为已读」（issue #288）按它比较——
+	// HH:MM:SS 跨天不可比，前端只拿到时分秒就分不出「今天 09:00」与「昨天 09:00」。
+	LastUnix int64  `json:"last_unix,omitempty"`
+	Sev      string `json:"sev"`              // bad | warn | info
+	Until    string `json:"until,omitempty"`  // 模型级限流的解除时刻（上游文案里的重置时间）
+	Sample   string `json:"sample,omitempty"` // 表格正文样本（截断，供一眼认出类别）
 	// SampleFull 与 Sample 同一行原文，只放宽到 sampleFullBytes 供 title 悬停看全文。
 	// 分开两个字段：正文要短才不撑爆表格，而 160B 常把上游 body 的 msg 切掉一半
 	// （issue #61：悬停也看不到剩下的，因为 title 原先复用了已截断的 Sample）。
@@ -53,7 +56,7 @@ var (
 	reReset    = regexp.MustCompile(`将在\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})|will reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})`)
 	// 调度族失败行（scheduler）：`WARN: keepalive 昵称(uid8): <err>` —— 账号标签紧跟任务名，
 	// 没有 acct= 前缀，账号要从这里取。
-	reTask = regexp.MustCompile(`^(?:WARN: |ERR: )?(checkin|keepalive|balance|travel|activity|user-resource|streak-bonus|blackcat|lottery) ([^:]+):`)
+	reTask = regexp.MustCompile(`^(?:WARN: |ERR: )?(checkin|keepalive|balance|travel|activity|user-resource|streak-bonus|lottery) ([^:]+):`)
 )
 
 // taskKinds 调度任务名 → 错误类型（人话）。
@@ -65,7 +68,6 @@ var taskKinds = map[string]string{
 	"activity":      "活跃上报失败",
 	"user-resource": "账号资源查询失败",
 	"streak-bonus":  "连登兑换/抽奖失败",
-	"blackcat":      "夜猫子任务失败",
 	"lottery":       "抽奖失败",
 }
 
@@ -125,6 +127,16 @@ func kindOf(line string) (kind, code string, sev string) {
 			kind, sev = "上游流解析失败", sevWarn
 		case strings.Contains(line, "[continue]"):
 			kind, sev = "续写降级", sevWarn
+		case strings.Contains(line, "[narration]"):
+			// 预告句救援：模型停在「……：」上被续写。与 toolonly 分开计数，运维才能
+			// 判断是哪条规则在动（issue #209 的建议 3）。
+			kind, sev = "续写救援（预告句）", sevInfo
+		case strings.Contains(line, "[toolonly]"):
+			// 「说一句就停」的救援：命中说明客户端刚才差点看到中途停下，救回来是好事，
+			// 但要能算出救了多少、救回的是工具调用还是只有正文——按 info 记，进「救援」一栏。
+			kind, sev = "续写救援（说一句就停）", sevInfo
+		case strings.Contains(line, "[starved]"):
+			kind, sev = "续写救援（思考吃光预算）", sevInfo
 		case strings.Contains(line, "fetch models"), strings.Contains(line, "global models"),
 			strings.Contains(line, "models.dev fetch"), strings.Contains(line, "model.json"):
 			kind, sev = "模型目录拉取异常", sevWarn
@@ -132,8 +144,28 @@ func kindOf(line string) (kind, code string, sev string) {
 			kind, sev = "积分保底让位", sevInfo
 		case strings.Contains(line, "本次大前缀未命中"):
 			kind, sev = "缓存重算（费用）", sevWarn
+		case strings.Contains(line, "finish_reason=length 正文截断"):
+			// 输出额度用尽被切断（客户端 max_tokens 太小，或思考吃光同一份额度）。
+			// 上游回的是 200 + finish_reason=length，链路本身成功，所以既不是 bad 也不是
+			// 上游故障——单独成一类，运维才能把「回答写到一半停了」与真正的失败分开看。
+			kind, sev = "正文截断（finish=length）", sevWarn
+		case strings.Contains(line, "工具调用流在末帧 usage 前结束"):
+			// 工具调用分片发完就没了末帧 usage：客户端拿着半截 JSON 参数只能拒跑。
+			// 链路 200，但这一回合实际没跑成——与「上游断流（已补截断终态）」分开计数。
+			kind, sev = "工具调用被剪断（无 usage）", sevWarn
+		case strings.Contains(line, "上游未给终态就结束"):
+			// 上游连接说到一半断开（无 finish_reason、无 [DONE]）。网关已补截断终态，
+			// 客户端知道被截断，但这是上游侧的真故障，值得单独一类盯。
+			// 客户端自己断开的场景不再记这条（见 StreamHint 的 clientGone 判定），
+			// 所以这里看到的都是上游的问题。
+			kind, sev = "上游断流（已补截断终态）", sevWarn
 		case strings.Contains(line, "rotate backoff aborted"):
 			kind, sev = "轮转退避中止", sevInfo
+		case strings.Contains(line, "streak.days=0"), strings.Contains(line, "streak check failed"):
+			// 活跃上报本身已经 200，这两条是「回读连登天数」的只读自检没对上：可能当天
+			// 已计过、也可能是真被静默丢弃。归到「活跃上报失败」会让人去查账号，而账号
+			// 完全正常（issue #317）。
+			kind, sev = "活跃自检未对上（上报已 200）", sevInfo
 		default:
 			if m := reTask.FindStringSubmatch(line); m != nil {
 				kind, sev = taskKinds[m[1]], sevWarn
@@ -175,7 +207,11 @@ func AggregateErrors(lines []LogLine) []ErrStat {
 
 	for _, ln := range lines {
 		txt := strings.TrimSpace(ln.Text)
-		if !strings.HasPrefix(txt, "WARN") && !strings.HasPrefix(txt, "ERR") {
+		// WARN/ERR 之外，只额外放行「续写救援」这三族（它们是 info 级的好消息，
+		// 但必须能数出来）：其余 INFO 噪音不进汇总。
+		rescue := strings.Contains(txt, "[toolonly]") || strings.Contains(txt, "[narration]") ||
+			strings.Contains(txt, "[starved]")
+		if !rescue && !strings.HasPrefix(txt, "WARN") && !strings.HasPrefix(txt, "ERR") {
 			continue
 		}
 		kind, code, sev := kindOf(txt)
@@ -217,6 +253,7 @@ func AggregateErrors(lines []LogLine) []ErrStat {
 		}
 		if !ln.TS.IsZero() {
 			st.Last = ln.TS.Format("15:04:05")
+			st.LastUnix = ln.TS.Unix()
 		}
 	}
 

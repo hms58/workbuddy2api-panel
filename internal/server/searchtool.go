@@ -51,19 +51,24 @@ type serverSearchTool struct {
 	MaxUses int
 }
 
-// webSearchFunction 服务端工具声明 → 上游认的 function 工具（模型据此写检索词）。
-func webSearchFunction(name string) map[string]any {
+// toolProbeFunction 服务端工具声明 → 上游认的 function 工具（模型据此自己写参数：
+// web_search 的检索词、image_generation 的提示词）。
+func toolProbeFunction(name string) map[string]any {
+	// 参数名随工具走：image_generation 的描述要的是 prompt，schema 若还写 query 就前后矛盾，
+	// 只靠 toolCalls 两个键都认才勉强对上；这里让 schema 与描述一致。
+	param, desc := "query", "Search query"
+	if name == imageToolName {
+		param, desc = "prompt", "Detailed visual prompt for the image"
+	}
 	return map[string]any{"type": "function", "function": map[string]any{
-		"name": name,
-		"description": "Search the public web for up-to-date information. " +
-			"Returns web pages with title, url and snippet. Use it when the answer " +
-			"depends on recent or external facts.",
+		"name":        name,
+		"description": probeFunctionDescription(name),
 		"parameters": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"query": map[string]any{"type": "string", "description": "Search query"},
+				param: map[string]any{"type": "string", "description": desc},
 			},
-			"required": []string{"query"},
+			"required": []string{param},
 		},
 	}}
 }
@@ -72,6 +77,11 @@ func webSearchFunction(name string) map[string]any {
 // 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
 // server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
 func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any) {
+	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
+	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
+	if h.loadLive().WebSearchOff {
+		return nil, nil
+	}
 	var obj map[string]any
 	if err := json.Unmarshal(chat, &obj); err != nil {
 		return nil, nil
@@ -80,44 +90,23 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 	if len(msgs) == 0 {
 		return nil, nil
 	}
-	model, _ := obj["model"].(string)
-	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
-	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
-	realm, bare := resolveModel(model)
-	if realm != "global" {
-		realm = "cn"
-	}
 	limit := tool.MaxUses
 	if limit <= 0 || limit > webSearchMaxUses {
 		limit = webSearchMaxUses
 	}
-	tools, _ := obj["tools"].([]any)
-	probeTools := append(append([]any{}, tools...), webSearchFunction(tool.Name))
 	probeMsgs := append([]any{}, msgs...)
-
 	var items []string
 	var done []searchDone
 	for uses := 0; uses < limit; {
-		probe := map[string]any{"model": bare, "messages": probeMsgs, "tools": probeTools, "stream": false}
-		for _, k := range []string{"temperature", "top_p", "max_tokens", "reasoning_effort", "tool_choice"} {
-			if v, ok := obj[k]; ok {
-				probe[k] = v
-			}
-		}
-		pb, err := json.Marshal(probe)
-		if err != nil {
-			return nil, nil
-		}
-		msg, err := h.probeOnce(ctx, realm, bare, pb)
+		calls, next, realm, bare, err := h.hostedProbe(ctx, obj, probeMsgs, tool.Name)
 		if err != nil {
 			log.Printf("WARN: [messages] web_search 探测失败，降级为普通对话: %v", err)
 			return nil, nil
 		}
-		calls := webSearchCalls(msg, tool.Name)
 		if len(calls) == 0 {
 			break // 模型自己决定不搜了
 		}
-		probeMsgs = append(probeMsgs, msg) // 探测轮自己的助手消息（含 tool_calls）回填
+		probeMsgs = next
 		for _, c := range calls {
 			if uses >= limit {
 				break
@@ -132,9 +121,7 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 			if ok {
 				done = append(done, searchDone{Query: c.Query, Results: results})
 			}
-			probeMsgs = append(probeMsgs, map[string]any{
-				"role": "tool", "tool_call_id": c.ID, "content": text,
-			})
+			probeMsgs = append(probeMsgs, toolResultMsg(c.ID, text))
 		}
 	}
 	if len(items) == 0 {
@@ -155,6 +142,51 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 	return b, searchPrelude(tool.Name, done)
 }
 
+// probeFunctionDescription 探测工具的描述：两种托管工具各一句，模型才知道该写什么参数。
+func probeFunctionDescription(name string) string {
+	if name == imageToolName {
+		return "Generate one image from a detailed text prompt. Call it whenever the user " +
+			"asks for a picture, poster, illustration or photo; write a self-contained " +
+			"visual prompt (subject, style, composition, colors)."
+	}
+	return "Search the public web for up-to-date information. Returns web pages with " +
+		"title, url and snippet. Use it when the answer depends on recent or external facts."
+}
+
+// hostedProbe 一轮「让模型自己写参数」的非流式探测：把托管工具声明成 function 送上去，
+// 取回它对本工具的调用（web_search / image_generation 共用）。err 非 nil 表示探测失败，
+// 调用方降级为普通对话；calls 为空表示模型这一轮没打算用该工具。
+func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, toolName string) (calls []searchCall, probeMsgs []any, realm, bare string, err error) {
+	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
+	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
+	realm, bare = resolveModel(asString(obj["model"]))
+	if realm != "global" {
+		realm = "cn"
+	}
+	tools, _ := obj["tools"].([]any)
+	probeTools := append(append([]any{}, tools...), toolProbeFunction(toolName))
+	probe := map[string]any{"model": bare, "messages": msgs, "tools": probeTools, "stream": false}
+	for _, k := range []string{"temperature", "top_p", "max_tokens", "reasoning_effort", "tool_choice"} {
+		if v, ok := obj[k]; ok {
+			probe[k] = v
+		}
+	}
+	pb, err := json.Marshal(probe)
+	if err != nil {
+		return nil, nil, realm, bare, err
+	}
+	msg, err := h.probeOnce(ctx, realm, bare, pb)
+	if err != nil {
+		return nil, nil, realm, bare, err
+	}
+	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), realm, bare, nil
+}
+
+// toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。
+func toolResultMsg(callID, text string) map[string]any {
+	return map[string]any{"role": "tool", "tool_call_id": callID, "content": text}
+}
+
 // searchDone 一次成功的检索（回报给客户端用）。
 type searchDone struct {
 	Query   string
@@ -164,6 +196,12 @@ type searchDone struct {
 // searchPrelude 组装 Anthropic 的服务端工具块：每次检索一对
 // server_tool_use（模型发起）+ web_search_tool_result（网关执行结果）。
 // 只在真检索成功时回报——失败的检索没有结果块可发（客户端可见的失败仍走文本）。
+//
+// web_search_result 的字段必须补齐（见 webSearchResult）：官方响应里
+// encrypted_content 是**必填字符串**（官方 SDK 的 WebSearchResultBlock 把它写成
+// encrypted_content: string，无 ?），page_age 是**可空**（string | null）。
+// 少给 encrypted_content，整条结果块在客户端解析阶段就被判非法，表现为
+// 「联网搜索这次调用直接失败」——比缺内容严重得多。
 func searchPrelude(name string, done []searchDone) []any {
 	if len(done) == 0 {
 		return nil
@@ -177,7 +215,7 @@ func searchPrelude(name string, done []searchDone) []any {
 		})
 		content := make([]any, 0, len(d.Results))
 		for _, r := range d.Results {
-			content = append(content, map[string]any{"type": "web_search_result", "title": r.Title, "url": r.URL})
+			content = append(content, webSearchResult(r))
 		}
 		out = append(out, map[string]any{
 			"type": "web_search_tool_result", "tool_use_id": id, "content": content,
@@ -189,8 +227,31 @@ func searchPrelude(name string, done []searchDone) []any {
 // searchCall 模型要的一次检索。
 type searchCall struct{ ID, Query string }
 
-// webSearchCalls 取出本轮里对 name 工具的调用（参数非法/无 query 的丢弃）。
-func webSearchCalls(msg map[string]any, name string) []searchCall {
+// webSearchResult 单条检索结果 → Anthropic 的 web_search_result 块。
+//
+// 字段纪律（照官方 /v1/messages + web_search 的响应实况，也与官方 SDK 的
+// WebSearchResultBlock 一一对应）：
+//   - type/url/title：原样带；
+//   - encrypted_content：**必填 string**（SDK 类型无 ?），官方拿它做多轮引用回传
+//     校验（官方文档：缺了或被改过，把结果回传的后续请求会 400）。网关的检索结果
+//     来自官方 agenttool 明文，没有可回传的密文，故给空串——「不加密的空内容」
+//     在协议上是合法值。**不能省略**：客户端 schema 是 required，缺字段会让
+//     整条 web_search_tool_result 块判非法、本次联网调用直接失败；
+//   - page_age：可空（SDK 类型是 string | null，客户端 schema 为 nullish）。上游
+//     agenttool 不提供该信息，故显式给 null —— 与官方对「未知更新时间」的回法一致，
+//     也让出站块形状固定、便于排查。
+func webSearchResult(r upstream.SearchResult) map[string]any {
+	return map[string]any{
+		"type":              "web_search_result",
+		"url":               r.URL,
+		"title":             r.Title,
+		"encrypted_content": "",
+		"page_age":          nil,
+	}
+}
+
+// toolCalls 取出本轮里对 name 工具的调用（参数非法/无 query 的丢弃）。
+func toolCalls(msg map[string]any, name string) []searchCall {
 	var out []searchCall
 	for _, t := range anySlice(msg["tool_calls"]) {
 		m, ok := t.(map[string]any)
@@ -201,13 +262,19 @@ func webSearchCalls(msg map[string]any, name string) []searchCall {
 		if asString(fn["name"]) != name {
 			continue
 		}
+		// 两种托管工具的参数名不同：web_search 用 query，image_generation 用 prompt。
 		var args struct {
-			Query string `json:"query"`
+			Query  string `json:"query"`
+			Prompt string `json:"prompt"`
 		}
 		if err := json.Unmarshal([]byte(asString(fn["arguments"])), &args); err != nil {
 			continue
 		}
-		if q := strings.TrimSpace(args.Query); q != "" {
+		q := strings.TrimSpace(args.Query)
+		if q == "" {
+			q = strings.TrimSpace(args.Prompt)
+		}
+		if q != "" {
 			out = append(out, searchCall{ID: asString(m["id"]), Query: q})
 		}
 	}
@@ -230,7 +297,7 @@ func anySlice(v any) []any {
 	return nil
 }
 
-// probeOnce 一次非流式探测：上游只认流式，故按 SSE 聚合成整条响应后取
+// probeOnce 一次非流式探测（托管工具探测轮共用）：上游只认流式，故按 SSE 聚合成整条响应后取
 // choices[0].message（与 /v1/chat/completions 的 stream:false 同径）。
 func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (map[string]any, error) {
 	tried := map[string]bool{}
@@ -241,12 +308,18 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 			break
 		}
 		tried[a.UID] = true
-		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{}, nil)
+		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
+		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary}, nil)
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+				// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
+				// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
+				if _, ok := requestErrorCodes[ue.Kind]; ok {
+					break
+				}
 			}
 			continue
 		}

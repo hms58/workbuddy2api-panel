@@ -7,8 +7,36 @@ package upstream
 import (
 	"encoding/json"
 	"log"
+	"math"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 )
+
+// reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
+var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
+
+// nulPattern 匹配 pattern 里对 NUL 码位的引用：RE2 的 \x{0} / \x00，JS 的 \u0000 / \u{0}。
+// issue #333：上游对这类 pattern 回 11133 整包拒收（上报者实测 400，删掉 pattern 即 200）。
+// 本网关 29 号池 35 次真号请求复现不到（同一 payload 全 200），但丢掉一条 pattern 只是
+// 放宽一条本地入参正则，与 #276 同口径，留着则可能整包工具作废。
+var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
+
+// re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
+// 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
+func re2Pattern(p string) (string, bool) {
+	if !strings.Contains(p, `\u`) {
+		return p, true
+	}
+	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
+		return `\x{` + strings.Trim(m[2:], "{}") + `}`
+	})
+	if _, err := regexp.Compile(q); err != nil {
+		return "", false
+	}
+	return q, true
+}
 
 // PrepareBodyOpt 单 pass 改写；sanitize=false 时行为完全还原（仅强制 stream + 归一化 tool_choice）。
 func PrepareBodyOpt(src []byte, sanitize bool) []byte {
@@ -31,6 +59,17 @@ func PrepareBodyOptWithEffortsAndDefault(src []byte, sanitize bool, efforts map[
 	body, _ := PrepareBodyOptWithEffortsDefaultAndCaps(src, sanitize, efforts, defaultEfforts, nil)
 	return body
 }
+
+// prepareBodyParses 记录 prepareBodyOpt 对请求体的整树解析次数（观测/回归用）。
+// 每个 chat 请求在这里只应解析一次：会话键、首条 role、kimi 工具、会话字段
+// 注入都已各自走零分配扫描或并入本次解析。
+var prepareBodyParses atomic.Int64
+
+// PrepareBodyParseCount 返回累计整树解析次数（供测试与面板观测）。
+func PrepareBodyParseCount() int64 { return prepareBodyParses.Load() }
+
+// ResetPrepareBodyParseCount 归零计数（供测试）。
+func ResetPrepareBodyParseCount() { prepareBodyParses.Store(0) }
 
 // SplitRealmPrefix 解析网关的 realm 前缀协议（"[realm:]model"）：
 // 取第一个 ":"，前段恰为 "cn"/"global" 才剥离；否则视为裸名，realm 回落 "cn"。
@@ -66,7 +105,17 @@ func normalizeModelName(obj map[string]any) {
 // 导出入口不注入 prompt_cache_key（保持既有公开语义）；生产路径由
 // client.prepareBody 调用 prepareBodyOpt 并传入 cache 参数。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", "", false)
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "")
+	return body, eff
+}
+
+// PrepareBodyOptWithEffortPolicy 在 …Caps 之上接入网关思考档位策略（config
+// thinking 节）：客户端缺档补网关默认档；client_priority=false 时按网关档位
+// 改写客户端显式档（override_scope 控制是否连「关闭思考」一起改写）。
+// realm 用于 thinking.model_defaults 的 "realm:model" 精确匹配；policy 为 nil
+// 或未启用时与 …Caps 完全一致。
+func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy) ([]byte, string) {
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "")
 	return body, eff
 }
 
@@ -77,10 +126,11 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, cacheUID, cacheConversation string, injectCache bool) ([]byte, string, string) {
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
+	prepareBodyParses.Add(1)
 	var obj map[string]any
 	if err := json.Unmarshal(src, &obj); err != nil {
 		return src, "", ""
@@ -88,6 +138,10 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	// 先剥 realm 前缀：后续 injectCatalogMaxTokens / clampGPTMinMaxTokens /
 	// injectThinking / normalizeReasoningEffort 都按裸模型名查表，晚一步就会查空。
 	normalizeModelName(obj)
+	// 客户端侧提示字段（OpenAI SDK 常在 chat 请求里带）：上游不认这两个键，
+	// 纯兼容清理，原样透传只会让上游读到未知字段（hub 4b38c0b55 / 1ac984749）。
+	delete(obj, "store")
+	delete(obj, "prompt_cache_retention")
 	obj["stream"] = true
 	// max_completion_tokens → max_tokens 翻译（吸收上游 PR #116，Closes #117）：
 	// OpenAI 规范里 max_tokens 已 deprecated、max_completion_tokens 是新字段；
@@ -113,12 +167,19 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 	normalizeImageURL(obj)
 	normalizeStop(obj)
 	dropReasoningContentParts(obj)
-	// tool 配对两步（见 tool_pairing.go）：先重排再清理。所有模型一律执行（独立于
-	// deepseek-only 的 sanitize 开关）。这是「让请求通过」的安全网——不完整配对的
-	// tool_calls/tool 结果会让上游对之后每条消息都返 400，必须先行剔除；
-	// 插在结果中间的非 tool 消息（Codex image_resize_notice）同样判配对断裂，
-	// 先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
+	// 历史裁剪先于 tool 配对：cut 落在整轮边界上，不会切出半个 tool 配对；
+	// 万一客户端自己的历史本来就断了，后面两步照样兜底。
+	trimHistory(obj, keepRounds)
+	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果，再重排插入物，最后清孤儿。
+	// 所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求通过」的
+	// 安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，
+	// 必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）同样判
+	// 配对断裂，先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
+	// mergeAdjacent 排最前：相邻两批 tool_calls（中间夹正文）是「前一批无结果调用」，
+	// 不先并批，reorderEarly / repack 都把它当两条独立 assistant 原样放过。
 	if msgs, ok := obj["messages"].([]any); ok {
+		msgs, _ = mergeAdjacentToolCalls(msgs)
+		msgs, _ = reorderEarlyToolResults(msgs)
 		msgs, _ = repackToolResultBlocks(msgs)
 		msgs, _ = cleanupOrphanToolCalls(msgs)
 		// 无改动时两步都返回原 slice，这里回写等于零操作；任一步重排/删除
@@ -127,35 +188,109 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 		obj["messages"] = msgs
 	}
 	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
-	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
-	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
 	// requested 必须在 injectThinking 之前抓：它要回答的是「客户端发了什么」，
 	// 而 injectThinking 会给缺档的请求补默认档——补完之后两者就再也分不开了
 	// （issue #43：客户端设 max、日志显示 high，读者无法判断是「没收到 max」
 	// 还是「收到了但降级」，这一列必须能自证）。
 	requested := requestedEffort(obj)
 	modelName, _ := obj["model"].(string)
+	// 网关思考档位策略（见 effort_policy.go）同样先于 injectThinking：
+	// override_scope=all 要把客户端的 off/disabled 改写成「开启 + 目标档」，
+	// 晚一步就会被 injectThinking 写成 thinking.type=disabled 并删掉档位。
+	// client_priority=true 时这里只在「客户端没发档位」时补默认档。
+	policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
+	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
+	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
+	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
 	injectThinking(obj, lookupDefaultEffort(defaultEfforts, modelName))
 	effort := normalizeReasoningEffort(obj, efforts, defaultEfforts)
+	if policyEffort != "" {
+		// 网关写入的目标档已是「解析到支持列表」的结果；降级管线不会再改它，
+		// 但 effective 以实际写入值为准（off/disabled 被改写的场景 normalize
+		// 也可能返回空）。
+		effort = policyEffort
+	}
+	// 输出预算下限（见 output_budget.go）：客户端既要高档位思考、又把 max_tokens
+	// 给得比「这一档的思考都装不下」还小的时候，抬到该档的下限。抬的是上限不是
+	// 目标长度——模型写完了照样停，只是不再被思考挤掉正文。
+	ensureMinOutputBudget(obj, effort, maxOut)
 	// DeepSeek 多轮一致性：assistant 消息带 reasoning 痕迹时回填 reasoning_content
 	// （requiresReasoningContentOnAssistantMessages，见 thinking.go）。
 	backfillReasoningContent(obj)
+	// 出站前最后一道形状检查，两条都是「不可自愈的 400」：
+	//   - 空 text 段（11151）：客户端重试只会重放同一段历史，换号也救不回来；
+	//   - reasoning 镜像：Kimi/GLM/MiniMax 等按 `reasoning` 读历史，只看
+	//     reasoning_content 的话它们的多轮一致性校验会挂。
+	// 位置必须在 repack/cleanup 之后（那两步会把字符串 content 挪到别的消息上，先补位
+	// 再挪动等于漏掉被挪过去的那一段），也必须在 sanitize 之后（只含指纹的 text 段会被
+	// 净化洗成空串，先补位的话出站仍带 ""，照样 11151）。
+	mirrorUpstreamReasoning(obj)
 	if sanitize {
 		if msgs, ok := obj["messages"].([]any); ok {
 			sanitizeMessages(msgs, brandGlobal)
 		}
+		// tools 是客户端自带的能力声明，描述由客户端作者撰写，同样会带身份句
+		// （上游 issue：只洗 messages 时整段工具描述原样出站）。issue #395 同类。
+		// 不看 brandGlobal：工具描述不是用户发言，identity 档下也要洗（issue #337）。
+		sanitizeTools(obj["tools"])
 	}
+	if msgs, ok := obj["messages"].([]any); ok {
+		guardEmptyTextParts(msgs)
+	}
+	// 会话轮级字段（issue #51）：本轮已解析好的 map 就地补，与本函数的序列化合并；
+	// 旧实现是在 prepared body 上再 Unmarshal+Marshal 一次（100~500KB 的整树往返）。
+	injectConversationFieldsObj(obj, convReqID, traceID)
 	// prompt_cache_key：与 body 改写共用同一次 map，避免再 Unmarshal/Marshal 一遍。
 	if injectCache {
 		if key, ok := promptCacheKeyFor(obj, cacheUID, cacheConversation); ok {
 			obj["prompt_cache_key"] = key
 		}
 	}
+	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
+	// StreamHint / Aggregate 换回原值）；未开启时零改写。
+	maskOutboundMessages(obj)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src, requested, effort
 	}
 	return out, requested, effort
+}
+
+// trimHistory 只保留最近 keep 轮对话（issue #99）：一轮 = 一条 user 消息，连同其后
+// 的 assistant/tool 回复。更早的整轮丢弃——长会话的输入 token 几乎全在这里。
+//
+// 三条约束：
+//   - system 消息一条不删。它们是协议与人格，删了上游要么 400 11-128 要么人格丢失；
+//     cut 之前出现的 system 也提到前面保留（客户端把 system 插在中间的情况）。
+//   - cut 只落在 user 下标上，所以保留段开头永远不是 tool 结果——不会切出半个
+//     tool 配对（配不成对的上游直接 400）。客户端自己断掉的历史仍由后面的
+//     repack/cleanup 兜底。
+//   - keep <= 0 时不动 body（默认关闭，与没有这个功能完全一致）。
+func trimHistory(obj map[string]any, keep int) {
+	if keep <= 0 {
+		return
+	}
+	msgs, ok := obj["messages"].([]any)
+	if !ok {
+		return
+	}
+	users := make([]int, 0, 8)
+	for i, m := range msgs {
+		if mm, ok := m.(map[string]any); ok && mm["role"] == "user" {
+			users = append(users, i)
+		}
+	}
+	if len(users) <= keep {
+		return
+	}
+	cut := users[len(users)-keep]
+	kept := make([]any, 0, len(msgs)-cut+4)
+	for _, m := range msgs[:cut] {
+		if mm, ok := m.(map[string]any); ok && mm["role"] == "system" {
+			kept = append(kept, m)
+		}
+	}
+	obj["messages"] = append(kept, msgs[cut:]...)
 }
 
 // translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游
@@ -444,8 +579,8 @@ func normalizeStop(obj map[string]any) {
 // openai_responses_to_openai_chat_completions）会把助手历史里的思考片段原样透传进
 // /v1/chat/completions；上游 content 类型白名单不含它，命中即 HTTP 400 code=11101
 // 「unsupported content type at index 0: reasoning_text」。本仓自己的 responses 入站
-// 不产这种片段（客户端回传的 reasoning item 在 convertInputItems 里就丢弃了），这条
-// 是给「链路上游还有别的转换器」兜底。
+// 不产这种片段（客户端回传的 reasoning item 在 convertInputItems 里转成消息级的
+// reasoning_content 字段，不进 content），这条是给「链路上游还有别的转换器」兜底。
 //
 // 思考片段只是模型私有推理，下游续写不需要，剔除无副作用：
 //   - 删除 type 为 reasoning_text / reasoning 的片段（TrimSpace 后比较）
@@ -493,9 +628,18 @@ func dropReasoningContentParts(obj map[string]any) {
 	obj["messages"] = out
 }
 
+// consoleSystemFallback 兜底 system 正文：只写行为约定，不写身份（issue #187）。
+const consoleSystemFallback = "Follow the user's instructions and respond in the user's language."
+
 // ensureConsoleSystem global realm 兜底 system 注入（吸收 PR #45，防 console 域上游 code 11-128）：
-// 首条消息非 system 时在 messages 最前补一条 fallback system（"You are a helpful assistant."）。
-// 仅对 global 请求调用（CN 现状不动；即使首条就是 system 也不重复注入）。
+// 首条消息非 system 时在 messages 最前补一条 fallback system。仅对 global 请求调用
+// （CN 现状不动；即使首条就是 system 也不重复注入）。
+//
+// 兜底文本**不声明身份**（issue #187）：上游的判据只是「首条必须是 system」，正文不参与
+// 校验；写成「You are a helpful assistant.」等于网关自己往对话里插一句身份声明，与客户端
+// harness 自带的人设并列时，模型会把它当成外部注入而拒绝执行。这里只声明行为约定，
+// 不碰身份。
+//
 // body 不可解析时原样返回（与 prepareBody 语义一致：坏 body 不在这里二次错误化）。
 func ensureConsoleSystem(body []byte) []byte {
 	if len(body) == 0 {
@@ -515,7 +659,7 @@ func ensureConsoleSystem(body []byte) []byte {
 			return body // 首条已是 system：不注入
 		}
 	}
-	obj["messages"] = append([]any{map[string]any{"role": "system", "content": "You are a helpful assistant."}}, msgs...)
+	obj["messages"] = append([]any{map[string]any{"role": "system", "content": consoleSystemFallback}}, msgs...)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body
@@ -601,20 +745,307 @@ func normalizeToolPatterns(obj map[string]any) {
 		}
 		// OpenAI 形态 tools[].function.parameters；裸 tools[].parameters 兼容。
 		if fn, ok := tool["function"].(map[string]any); ok {
-			unescapePatternLiteralEscapes(fn["parameters"])
+			fn["parameters"] = normalizeToolParameters(fn["parameters"])
 		}
-		unescapePatternLiteralEscapes(tool["parameters"])
+		if _, ok := tool["parameters"]; ok {
+			tool["parameters"] = normalizeToolParameters(tool["parameters"])
+		}
 	}
 }
 
-// unescapePatternLiteralEscapes 递归改写 schema 树里 pattern 值与 patternProperties
-// 键中的 `\_` → `_`（patternProperties 的键也是正则；map 键不可原地改，命中时重建
-// 该层）。
-func unescapePatternLiteralEscapes(node any) {
+// normalizeToolParameters 归一化工具顶层参数定义（补齐 type: object、补齐 properties: {} 等），
+// 并递归规整深层 Schema 树，彻底根除 11129 invalid_function_call_parameters。
+func normalizeToolParameters(node any) any {
+	if node == nil {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	params, ok := node.(map[string]any)
+	if !ok {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	// 顶层 $ref：整份参数 schema 指向 $defs 时上游一刀拒收（实测 400 11129），而
+	// 嵌套 $ref 实测 200——只有顶层要处理。能就地展开就展开（保住真实参数定义），
+	// 展不开（非 #/$defs/ 的 ref、目标缺失、循环）也必须删掉：留着等于保证这颗工具
+	// 每次请求都 400，删掉至少退化成一个无参工具。
+	if ref, ok := params["$ref"].(string); ok {
+		delete(params, "$ref")
+		if defs, ok := params["$defs"].(map[string]any); ok && strings.HasPrefix(ref, "#/$defs/") {
+			if t, ok := inlineKimiSchema(map[string]any{"$ref": ref}, defs, nil, 0).(map[string]any); ok {
+				for k, v := range t {
+					if _, dup := params[k]; !dup {
+						params[k] = v
+					}
+				}
+			}
+		}
+	}
+	t, ok := params["type"].(string)
+	if !ok || strings.TrimSpace(t) == "" {
+		params["type"] = "object"
+	} else {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "str":
+			params["type"] = "string"
+		case "int":
+			params["type"] = "integer"
+		case "float":
+			params["type"] = "number"
+		case "bool":
+			params["type"] = "boolean"
+		case "dict":
+			params["type"] = "object"
+		case "list":
+			params["type"] = "array"
+		}
+	}
+	if params["type"] == "object" {
+		if _, hasProps := params["properties"].(map[string]any); !hasProps {
+			params["properties"] = map[string]any{}
+		}
+	}
+	normalizeSchemaTree(params)
+	return params
+}
+
+// schemaContainerKeys 定义了 JSON Schema 规范中的容器级 map。
+// 容器自身的键是属性名/定义名（用户数据），绝不能当做 Schema 关键字进行判定；
+// 递归时仅遍历其子 Schema 节点。
+var schemaContainerKeys = map[string]bool{
+	"properties":        true,
+	"patternProperties": true,
+	"$defs":             true,
+	"definitions":       true,
+	"dependentSchemas":  true,
+	// dependentRequired 的值是属性名数组、dependencies（draft-7）的值是属性名数组或子
+	// schema：键都是属性名。不当容器，属性名叫 items / type 时会被当成关键字改写
+	// （["type"] 被换成 {"type":"string"}）。
+	"dependentRequired": true,
+	"dependencies":      true,
+}
+
+// schemaDataKeys 取值是**数据**而不是 schema 的关键字：default / const / enum /
+// example(s) 里的对象就是客户端声明的取值本身，里面出现 type、items、required、null
+// 也只是数据。规整只作用于 schema，绝不递归进这些值——否则改写的是模型看到的默认值、
+// 常量和枚举项（如 default {"type":"str"} 被改成 "string"）。
+var schemaDataKeys = map[string]bool{
+	"default":  true,
+	"const":    true,
+	"enum":     true,
+	"example":  true,
+	"examples": true,
+}
+
+// schemaNumberKeys / schemaBoolKeys / schemaStringKeys 三组关键字的**取值类型**同样被
+// 上游按 Go 强类型反序列化校验，类型不符即整体拒收（code=11129，displayMsg「工具定义
+// 不合规」）。2026-11-18 在 www.workbuddy.cn 上逐形态单独实测，每个样本只带一处缺陷：
+//
+//	minimum:"1"        → 400 11129      minimum:1        → 200
+//	uniqueItems:"true" → 400 11129      uniqueItems:true → 200
+//	description:123    → 400 11129      description:"x"  → 200
+//	enum:"x"           → 400 11129      enum:["x"]       → 200
+//	additionalProperties:"false" → 400 11129
+//
+// 弱类型客户端（Python dict、PHP array、手写 JSON 模板）序列化出来就是这些形状；同一
+// 实测里联合类型 type:["string","null"]、oneOf、嵌套 $ref + $defs、items:{}、
+// required 指向不存在的属性全部 200，所以这里只纠这三组与顶层 $ref，不扩面。
+var schemaNumberKeys = []string{
+	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+	"minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+}
+var schemaBoolKeys = []string{"uniqueItems", "deprecated", "readOnly", "writeOnly"}
+var schemaStringKeys = []string{"description", "title", "format", "pattern"}
+
+// coerceSchemaKeywords 把三组关键字的取值纠成上游能接受的基本类型；纠不动就删键
+// （留着一个非法值等于保证整颗工具必然 400，删掉只是丢掉一条约束或注释）。
+func coerceSchemaKeywords(n map[string]any) {
+	for _, k := range schemaNumberKeys {
+		if v, ok := n[k]; ok {
+			if num, ok := schemaNumber(v); ok {
+				n[k] = num
+			} else {
+				delete(n, k)
+			}
+		}
+	}
+	for _, k := range schemaBoolKeys {
+		if v, ok := n[k]; ok {
+			if b, ok := schemaBool(v); ok {
+				n[k] = b
+			} else {
+				delete(n, k)
+			}
+		}
+	}
+	for _, k := range schemaStringKeys {
+		if v, ok := n[k]; ok {
+			if _, isStr := v.(string); !isStr {
+				delete(n, k)
+			}
+		}
+	}
+	if v, ok := n["additionalProperties"]; ok {
+		if _, isSchema := v.(map[string]any); !isSchema {
+			if b, ok := schemaBool(v); ok {
+				n["additionalProperties"] = b
+			} else {
+				delete(n, "additionalProperties")
+			}
+		}
+	}
+	for _, k := range []string{"enum", "examples"} {
+		if v, ok := n[k]; ok {
+			if _, isList := v.([]any); !isList {
+				delete(n, k)
+			}
+		}
+	}
+}
+
+// schemaNumber 纠数值关键字：数字原样，纯数字字符串转数值，其余（bool / 对象 /
+// NaN / Infinity）判非法。encoding/json 解出来的数字一律 float64，故一并返回 float64。
+func schemaNumber(v any) (any, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, false
+		}
+		return x, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return f, true
+	}
+	return nil, false
+}
+
+// schemaBool 纠布尔关键字：bool 原样，"true"/"false" 转义，其余判非法。
+func schemaBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "true":
+			return true, true
+		case "false":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// normalizeSchemaTree 递归归一化工具参数 schema 树：
+//   - 区分 Schema 节点与 Schema 容器：容器自身键为用户属性名，只对其子 Schema 做规整；
+//   - 剔除值为 nil 的关键字（description: null、title: null 等导致上游反序列化失败），
+//     数据关键字（default / const / enum / example(s)）的 null 保留；
+//   - 类型别名归一化（str/int/bool/dict/list 等 Python 非标类型别名映射至 JSON Schema 标准）；
+//   - 关键字取值类型纠偏（数值/布尔/字符串关键字，见 coerceSchemaKeywords）；
+//   - required 规整（剔除 nil、空字符串及非 string 元素，空列表直接清理）；
+//   - array items 规整（解包 tuple 模式，清理 nil items）；
+//   - pattern 值与 patternProperties 键里的 `\_` → `_`（patternProperties 的键也是正则；
+//     map 键不可原地改，命中时重建该层）；
+//   - 只有 enum、没有 type 的属性补上可无损推断的类型（见 inferEnumType）。
+func normalizeSchemaTree(node any) {
 	switch n := node.(type) {
 	case map[string]any:
-		if p, ok := n["pattern"].(string); ok && strings.Contains(p, `\_`) {
-			n["pattern"] = strings.ReplaceAll(p, `\_`, `_`)
+		// 0. 关键字取值类型纠偏。放在最前：纠不动的键被删掉，后面的 nil 剔除与类型推断
+		// 就只看剩下的合法值，不必每步都防一次类型。
+		coerceSchemaKeywords(n)
+		// 1. 剔除值为 nil 的关键字（避免上游 Go 强类型反序列化失败报 11129）。
+		// 数据关键字除外：const:null（只能是 null）、default:null（缺省为 null）是有意义的
+		// 取值，删了就改了语义（见 schemaDataKeys）。
+		for k, v := range n {
+			if v == nil && !schemaDataKeys[k] {
+				delete(n, k)
+			}
+		}
+
+		// 2. 类型别名归一化
+		if t, ok := n["type"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(t)) {
+			case "str":
+				n["type"] = "string"
+			case "int":
+				n["type"] = "integer"
+			case "float":
+				n["type"] = "number"
+			case "bool":
+				n["type"] = "boolean"
+			case "dict":
+				n["type"] = "object"
+			case "list":
+				n["type"] = "array"
+			case "":
+				if _, hasProps := n["properties"]; hasProps {
+					n["type"] = "object"
+				}
+			}
+		}
+
+		// 3. 规整 required 字段。重复项也要去重：`["a","a"]` 实测同样 400 11129。
+		if req, hasReq := n["required"]; hasReq {
+			if reqList, ok := req.([]any); ok {
+				var cleaned []any
+				seen := make(map[string]bool, len(reqList))
+				for _, item := range reqList {
+					if s, ok := item.(string); ok {
+						s = strings.TrimSpace(s)
+						if s != "" && !seen[s] {
+							seen[s] = true
+							cleaned = append(cleaned, s)
+						}
+					}
+				}
+				if len(cleaned) == 0 {
+					delete(n, "required")
+				} else {
+					n["required"] = cleaned
+				}
+			} else {
+				delete(n, "required")
+			}
+		}
+
+		// 4. 规整 array items
+		if items, hasItems := n["items"]; hasItems {
+			if items == nil {
+				delete(n, "items")
+			} else if itemList, ok := items.([]any); ok {
+				var firstDict map[string]any
+				for _, it := range itemList {
+					if d, ok := it.(map[string]any); ok {
+						firstDict = d
+						break
+					}
+				}
+				if firstDict != nil {
+					n["items"] = firstDict
+				} else {
+					n["items"] = map[string]any{"type": "string"}
+				}
+			}
+		}
+
+		// 5. pattern 转义修复
+		//   - `\_`（JS 正则里非法的转义，上游 RE2 也不认）：去掉反斜杠；
+		//   - `\uXXXX` / `\u{XXXX}`（JS 合法、RE2 没有 \u 转义）：换成等价的 \x{XXXX}。
+		//     issue #276：REA 6.9.0 给每个路径字段挂 ^[^\uD800-\uDFFF]*$，上游按 RE2
+		//     解析 → 400/11129「tools 不合规」，整个 tools 请求被拒，客户端所有工具都用
+		//     不了。译完仍编不过（混了别的 RE2 不认的语法）就丢掉这个 pattern：丢它只是
+		//     放宽一条本地正则，留着等于让整包工具被上游否掉。issue #333：pattern 里引用 NUL
+		//     码位（\x{0} / \x00 / \u0000）时上游同样整包 11133 拒收，按同一口径丢弃。
+		if p, ok := n["pattern"].(string); ok {
+			if strings.Contains(p, `\_`) {
+				p = strings.ReplaceAll(p, `\_`, `_`)
+			}
+			// NUL 引用（含译后的 \x{0}）与裸 NUL 字节一并按「编不过」处理（issue #333）。
+			if fixed, compiled := re2Pattern(p); compiled && !nulPattern.MatchString(fixed) && !strings.ContainsRune(fixed, 0) {
+				n["pattern"] = fixed
+			} else {
+				delete(n, "pattern")
+			}
 		}
 		if props, ok := n["patternProperties"].(map[string]any); ok {
 			rebuilt := false
@@ -630,12 +1061,71 @@ func unescapePatternLiteralEscapes(node any) {
 				n["patternProperties"] = fixed
 			}
 		}
-		for _, v := range n {
-			unescapePatternLiteralEscapes(v)
+
+		// 6. enum 缺 type 自动推断
+		if _, hasType := n["type"]; !hasType {
+			if e, ok := n["enum"].([]any); ok && len(e) > 0 {
+				if t := inferEnumType(e); t != "" {
+					n["type"] = t
+				}
+			}
+		}
+
+		// 7. 递归子树：容器键只遍历子 Schema，防止容器键（如属性名 required）被当成 Schema 关键字误删
+		for k, v := range n {
+			if schemaDataKeys[k] {
+				continue // 数据值，不是 schema（见 schemaDataKeys）
+			}
+			if schemaContainerKeys[k] {
+				if c, ok := v.(map[string]any); ok {
+					for childKey, child := range c {
+						if child == nil {
+							delete(c, childKey)
+							continue
+						}
+						normalizeSchemaTree(child)
+					}
+				}
+				continue
+			}
+			normalizeSchemaTree(v)
 		}
 	case []any:
 		for _, v := range n {
-			unescapePatternLiteralEscapes(v)
+			normalizeSchemaTree(v)
 		}
 	}
+}
+
+// inferEnumType 从 enum 取值推断 JSON Schema 类型；推不出唯一类型时返回空（不改写）。
+// 数字经 encoding/json 解出来一律是 float64，故按「全为整数值」区分 integer / number。
+func inferEnumType(values []any) string {
+	var strs, nums, ints, bools int
+	for _, v := range values {
+		switch x := v.(type) {
+		case string:
+			strs++
+		case bool:
+			bools++
+		case float64:
+			nums++
+			if x == math.Trunc(x) {
+				ints++
+			}
+		default:
+			return "" // null / 对象 / 数组：类型不唯一，不猜
+		}
+	}
+	n := len(values)
+	switch {
+	case strs == n:
+		return "string"
+	case bools == n:
+		return "boolean"
+	case nums == n && ints == n:
+		return "integer"
+	case nums == n:
+		return "number"
+	}
+	return ""
 }

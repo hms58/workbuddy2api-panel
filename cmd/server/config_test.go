@@ -2,16 +2,20 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 func TestDefault(t *testing.T) {
 	c := Default()
-	if c.Listen != ":7863" {
+	if c.Listen != "127.0.0.1:7863" {
 		t.Errorf("listen=%s", c.Listen)
 	}
 	if err := c.normalize(); err != nil {
@@ -131,6 +135,25 @@ func TestLoggingDefaults(t *testing.T) {
 	}
 }
 
+// 回归：request_archive_max_mb<=0 的回落不能顺手把 panel_log_enabled 的显式 false 改回 true；
+// 面板日志的保留天数/总量各自回落。
+func TestPanelLogSettingsIndependentOfRequestArchive(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"logging":{"request_archive_max_mb":0,"panel_log_enabled":false,"panel_log_retention_days":3,"panel_log_max_mb":20}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Logging.PanelLogEnabled || c.Logging.PanelLogRetentionDays != 3 || c.Logging.PanelLogMaxMB != 20 {
+		t.Fatalf("panel log 设置被请求归档的回落改写: %+v", c.Logging)
+	}
+	fallback, err := ParseConfig([]byte(`{"logging":{"panel_log_retention_days":0,"panel_log_max_mb":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fallback.Logging.PanelLogEnabled || fallback.Logging.PanelLogRetentionDays != 7 || fallback.Logging.PanelLogMaxMB != 50 {
+		t.Fatalf("panel log 回落: %+v", fallback.Logging)
+	}
+}
+
 func TestLoadFile(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "c.json")
@@ -199,7 +222,7 @@ func TestNewPoolConfigDefaults(t *testing.T) {
 	if c.Pool.IdleWeightPerHour != 0.5 || c.Pool.IdleWeightMax != 5.0 {
 		t.Errorf("idle weights=%v/%v", c.Pool.IdleWeightPerHour, c.Pool.IdleWeightMax)
 	}
-	if !c.Pool.PreferExpiring || c.ExpiringSoonDur != 7*24*time.Hour {
+	if !c.Pool.PreferExpiring || c.ExpiringSoonDur != 30*24*time.Hour {
 		t.Errorf("expiring defaults: enabled=%v window=%v", c.Pool.PreferExpiring, c.ExpiringSoonDur)
 	}
 	if c.SoftRateMaxDur.Hours() != 2 {
@@ -659,7 +682,7 @@ func TestWriteDefault(t *testing.T) {
 	if c.APIKey != key {
 		t.Errorf("api_key=%q want %q", c.APIKey, key)
 	}
-	if c.Listen != ":7863" || c.AuthDir != "./auths" || c.StateFile != "./data/state.json" {
+	if c.Listen != "127.0.0.1:7863" || c.AuthDir != defaultAuthDir() || c.StateFile != "./data/state.json" {
 		t.Errorf("generated defaults off: %+v", c)
 	}
 	if len(c.Schedule.CheckinHours) == 0 || !c.Schedule.CheckinEnabled {
@@ -715,8 +738,8 @@ func TestKeepaliveRefreshWindow(t *testing.T) {
 	if err := c.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if c.Schedule.KeepaliveRefreshWindow != "168h" || c.KeepaliveRefreshWindowDur != 168*time.Hour {
-		t.Fatalf("default keepalive window=%q/%v want 168h", c.Schedule.KeepaliveRefreshWindow, c.KeepaliveRefreshWindowDur)
+	if c.Schedule.KeepaliveRefreshWindow != "720h" || c.KeepaliveRefreshWindowDur != 720*time.Hour {
+		t.Fatalf("default keepalive window=%q/%v want 720h", c.Schedule.KeepaliveRefreshWindow, c.KeepaliveRefreshWindowDur)
 	}
 
 	dir := t.TempDir()
@@ -740,8 +763,8 @@ func TestKeepaliveRefreshWindow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("缺键不应报错: %v", err)
 	}
-	if c3.KeepaliveRefreshWindowDur != 168*time.Hour {
-		t.Errorf("缺键窗口=%v want 168h", c3.KeepaliveRefreshWindowDur)
+	if c3.KeepaliveRefreshWindowDur != 720*time.Hour {
+		t.Errorf("缺键窗口=%v want 720h", c3.KeepaliveRefreshWindowDur)
 	}
 
 	for _, raw := range []string{"0s", "-1h", "not-a-duration"} {
@@ -976,6 +999,30 @@ func TestReserveCreditsDefaultAndOff(t *testing.T) {
 	}
 }
 
+// TestReserveCreditsByUIDNormalized 账号级覆盖的归一化：0 保留、正值保留、
+// 负值与空键剔除（不钳 0）。
+func TestReserveCreditsByUIDNormalized(t *testing.T) {
+	fp := filepath.Join(t.TempDir(), "reserve_by_uid.json")
+	body := `{"pool":{"reserve_credits_by_uid":{"u1":0,"u2":25,"neg":-3," ":7}}}`
+	if err := os.WriteFile(fp, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(fp)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got := c.Pool.ReserveCreditsByUID
+	if len(got) != 2 || got["u1"] != 0 || got["u2"] != 25 {
+		t.Fatalf("want {u1:0,u2:25}, got %v", got)
+	}
+	if _, ok := got["neg"]; ok {
+		t.Fatal("负值应剔除（不能钳 0）")
+	}
+	if _, ok := got[" "]; ok {
+		t.Fatal("空键应剔除")
+	}
+}
+
 // TestServerReadTimeout 入站读取上限（issue #100）：空值回落默认 300s；
 // "0" = 显式不限制（0 是合法值不回落）；负值 fail fast（静默钳 0 会把保护悄悄关掉）。
 func TestServerReadTimeout(t *testing.T) {
@@ -1095,5 +1142,202 @@ func TestPeriodicJitterPermillConfig(t *testing.T) {
 	}
 	if c2.Schedule.BalanceRefreshJitterPermill != 250 || c2.Schedule.TaskSweepJitterPermill != 100 {
 		t.Fatalf("env override: %+v", c2.Schedule)
+	}
+}
+
+func TestThinkingDefaults(t *testing.T) {
+	c := Default()
+	if !c.Thinking.Enabled {
+		t.Error("thinking.enabled default should be true")
+	}
+	// 缺省 high（upstream.DefaultGatewayEffort），不是 max：思考与正文共用一份输出
+	// 额度，max 会把预算烧在思考上、正文只剩半句。
+	if c.Thinking.DefaultEffort != upstream.DefaultGatewayEffort {
+		t.Errorf("thinking.default_effort=%q want %q", c.Thinking.DefaultEffort, upstream.DefaultGatewayEffort)
+	}
+	if !c.Thinking.ClientPriority {
+		t.Error("thinking.client_priority default should be true")
+	}
+	if c.Thinking.OverrideScope != "level" {
+		t.Errorf("thinking.override_scope=%q want level", c.Thinking.OverrideScope)
+	}
+}
+
+func TestThinkingRejectsInvalid(t *testing.T) {
+	for _, raw := range []string{
+		`{"thinking":{"default_effort":"turbo"}}`,
+		`{"thinking":{"default_effort":"off"}}`,
+		`{"thinking":{"override_scope":"everything"}}`,
+		`{"thinking":{"model_defaults":{"glm-5.2":"ultra"}}}`,
+	} {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Fatalf("%s should be rejected", raw)
+		}
+	}
+}
+
+func TestThinkingNormalize(t *testing.T) {
+	c, err := ParseConfig([]byte(`{"thinking":{"default_effort":" HIGH ","override_scope":"ALL",` +
+		`"model_defaults":{" glm-5.2 ":"Max","legacy":"inherit","":"high","blank":" ","glm-5.3":"Off"}}}`))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if c.Thinking.DefaultEffort != "high" {
+		t.Errorf("default_effort=%q want high", c.Thinking.DefaultEffort)
+	}
+	if c.Thinking.OverrideScope != "all" {
+		t.Errorf("override_scope=%q want all", c.Thinking.OverrideScope)
+	}
+	if got := c.Thinking.ModelDefaults; len(got) != 2 || got["glm-5.2"] != "max" || got["glm-5.3"] != "off" {
+		t.Fatalf("model_defaults=%v（inherit/空键/空值应被剔除，off 是合法的按模型关闭）", got)
+	}
+}
+
+func TestThinkingEnvOverride(t *testing.T) {
+	t.Setenv("WB2A_THINKING_ENABLED", "false")
+	t.Setenv("WB2A_THINKING_DEFAULT_EFFORT", "xhigh")
+	t.Setenv("WB2A_THINKING_CLIENT_PRIORITY", "false")
+	t.Setenv("WB2A_THINKING_OVERRIDE_SCOPE", "all")
+	c := Default()
+	applyEnv(c)
+	if err := c.normalize(); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+	if c.Thinking.Enabled || c.Thinking.ClientPriority {
+		t.Fatalf("bool env override failed: %+v", c.Thinking)
+	}
+	if c.Thinking.DefaultEffort != "xhigh" || c.Thinking.OverrideScope != "all" {
+		t.Fatalf("string env override failed: %+v", c.Thinking)
+	}
+	if fields := c.EnvironmentManagedFields(); len(fields) == 0 {
+		t.Error("thinking env vars should be reported as managed")
+	}
+}
+
+func TestConfigExampleParses(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config.example.json"))
+	if err != nil {
+		t.Fatalf("read example: %v", err)
+	}
+	var cfg Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatalf("parse example: %v", err)
+	}
+	if err := cfg.normalizeThinking(); err != nil {
+		t.Fatalf("normalize example thinking: %v", err)
+	}
+	// default_effort 期望 high 而不是 max：思考与正文共用一份输出额度，max 会把预算
+	// 烧在思考上、正文只剩半句（实测 max 正文 1906 token vs high 3236 token）。
+	// 与 hub 的 WB_DEFAULT_REASONING_EFFORT 默认值同口径（issue #508）。
+	if !cfg.Thinking.Enabled || !cfg.Thinking.ClientPriority || cfg.Thinking.OverrideScope != "level" || cfg.Thinking.DefaultEffort != "high" {
+		t.Fatalf("unexpected example thinking defaults: %+v", cfg.Thinking)
+	}
+}
+
+// TestFillMissingConfigKeys 只补缺的键：已有值/未知键不动，补完能当配置解析，再调一次是空操作。
+//
+// 来由（issue #341）：用户升级后翻 config.json 看不出新增了哪些开关（例
+// pool.quota_scan_enabled）。运行时本来就按默认值生效，缺的只是文件里的可见性。
+func TestFillMissingConfigKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	// 故意缺 pool.quota_scan_enabled 等一批新键，并留一个手写未知键与一个大整数。
+	old := `{
+  "listen": "127.0.0.1:9999",
+  "api_key": "sk-keep-me",
+  "pool": {
+    "max_in_flight": 7
+  },
+  "my_custom_key": "keep me"
+}`
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	added, err := FillMissingConfigKeys(path)
+	if err != nil {
+		t.Fatalf("fill: %v", err)
+	}
+	joined := strings.Join(added, ",")
+	for _, want := range []string{"pool.quota_scan_enabled", "upstream", "models"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("补写列表应含 %s，实际 %v", want, added)
+		}
+	}
+	if strings.Contains(joined, "api_key") {
+		t.Errorf("api_key 不该被补（空串只会让人以为配过）：%v", added)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("补写后不是合法 JSON: %v\n%s", err, raw)
+	}
+	if m["my_custom_key"] != "keep me" {
+		t.Errorf("用户手写的未知键被动了: %v", m["my_custom_key"])
+	}
+	up, _ := m["upstream"].(map[string]any)
+	if up["timeout_seconds"] == nil {
+		t.Errorf("整块补进去的 upstream 应含 timeout_seconds: %v", up)
+	}
+	pool, _ := m["pool"].(map[string]any)
+	// UseNumber 保住原字面量；同时确认原有值没被默认值覆盖。
+	if fmt.Sprint(pool["max_in_flight"]) != "7" {
+		t.Errorf("已有值被改写: %v", pool["max_in_flight"])
+	}
+	// 补进去的键必须能当配置解析（拼上默认值的键也不能是坏的）。
+	c, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("补写后的配置解析失败: %v", err)
+	}
+	if c.Pool.QuotaScanEnabled {
+		t.Error("补进去的 pool.quota_scan_enabled 应为默认 false（真计费必须显式开）")
+	}
+	// 再调一次：什么都不缺，不重写文件（也不必报错）。
+	before := string(raw)
+	again, err := FillMissingConfigKeys(path)
+	if err != nil {
+		t.Fatalf("second fill: %v", err)
+	}
+	after, _ := os.ReadFile(path)
+	if len(again) != 0 || string(after) != before {
+		t.Errorf("第二次调用应无动作，实际补了 %v", again)
+	}
+}
+
+// models.routes 校验：写错的值静默跳过等于「配了不生效」，所以保存时就点名第几项。
+func TestNormalizeModelRoutes(t *testing.T) {
+	cases := []struct {
+		name   string
+		routes []livecfg.ModelRoute
+		want   string // 错误子串；空 = 应通过
+	}{
+		{"ok", []livecfg.ModelRoute{{Match: " gpt-5.5 ", Target: " global:gpt-5.5 ", OverrideCatalog: true}}, ""},
+		{"empty-match", []livecfg.ModelRoute{{Match: "  ", Target: "x"}}, "match 和 target 都不能为空"},
+		{"empty-target", []livecfg.ModelRoute{{Match: "a", Target: ""}}, "match 和 target 都不能为空"},
+		{"wildcard-target", []livecfg.ModelRoute{{Match: "a*", Target: "global:*"}}, "不能带通配"},
+		{"match-with-prefix", []livecfg.ModelRoute{{Match: "cn:a", Target: "b"}}, "不能带域前缀"},
+		{"bad-target-prefix", []livecfg.ModelRoute{{Match: "a", Target: "globall:b"}}, "前缀只能是"},
+		{"target-without-name", []livecfg.ModelRoute{{Match: "a", Target: "global:"}}, "缺少模型名"},
+	}
+	for _, tc := range cases {
+		c := &Config{}
+		c.Models.Routes = tc.routes
+		err := c.normalizeModelRoutes()
+		if tc.want == "" {
+			if err != nil {
+				t.Errorf("%s: 合法配置被拒: %v", tc.name, err)
+				continue
+			}
+			if got := c.Models.Routes[0]; got.Match != "gpt-5.5" || got.Target != "global:gpt-5.5" {
+				t.Errorf("%s: 两端空白应被裁掉，实际 match=%q target=%q", tc.name, got.Match, got.Target)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err=%v, want 含 %q", tc.name, err, tc.want)
+		}
 	}
 }

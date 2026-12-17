@@ -11,6 +11,7 @@ import (
 func TestGatewayHintModelParamInvalidImageTriState(t *testing.T) {
 	const msg = `{"code":11133,"msg":"the request parameters were rejected by the model provider"}`
 	const neutral = "request parameters were rejected by the model provider; check message format and model capabilities"
+	const imageRejected = "request parameters were rejected by the model provider; if the image is an svg, rasterise it to png first (png/jpeg/gif/webp/bmp/tiff are accepted)"
 
 	// 目录声明了 false（显式）：才敢断言「不支持图片」。
 	got := GatewayHint(ErrModelParamInvalid, msg, HintContext{
@@ -21,22 +22,23 @@ func TestGatewayHintModelParamInvalidImageTriState(t *testing.T) {
 		t.Errorf("显式 false 应给出换模型指向，got=%q", got)
 	}
 
-	// 目录**没声明**该能力（缺键）：无从判断 → 中性文案，不得断言不支持。
+	// 目录**没声明**该能力（缺键）：无从判断 → 不得断言不支持，只给格式指向。
 	got = GatewayHint(ErrModelParamInvalid, msg, HintContext{
 		Model: "auto-chat", HasImage: true, ModelInCatalog: true,
 		ModelSupportsImagesKnown: false, ModelSupportsImages: false,
 	})
-	if got != neutral {
-		t.Errorf("缺声明时必须退中性文案（不得编造能力事实），got=%q", got)
+	if got != imageRejected {
+		t.Errorf("缺声明时不得编造能力事实，只给图片格式指向，got=%q", got)
 	}
 
-	// 声明支持图片、但请求确实带图且参数被拒 → 中性（问题不在图片）。
+	// 声明支持图片、但请求确实带图且参数被拒 → 同样给格式指向（svg 与合法图片
+	// 回的是同一个 11133，实测记录见 hint.go）。
 	got = GatewayHint(ErrModelParamInvalid, msg, HintContext{
 		Model: "glm-x", HasImage: true, ModelInCatalog: true,
 		ModelSupportsImagesKnown: true, ModelSupportsImages: true,
 	})
-	if got != neutral {
-		t.Errorf("支持图片的模型被拒参数时应中性，got=%q", got)
+	if got != imageRejected {
+		t.Errorf("带图被拒应指向图片格式，got=%q", got)
 	}
 
 	// 未带图的 11133：中性（可能是任意参数问题，不点名图片）。
@@ -123,5 +125,34 @@ func TestNoHealthyAccountHintForModel(t *testing.T) {
 		if got := NoHealthyAccountHintForModel(c.bare, c.other); got != noHealthyHint {
 			t.Errorf("NoHealthyAccountHintForModel(%q,%q) = %q, want fallback", c.bare, c.other, got)
 		}
+	}
+}
+
+// TestIsAdvisoryBlock 11-128 / 11128「请求被拦截，请重新发送」的判定必须窄：
+// 只认这两个 code 与建议重发文案，其它请求级 400 不命中（否则会把普通参数错误
+// 也重发两遍、并误报「换号无用」）。
+func TestIsAdvisoryBlock(t *testing.T) {
+	cases := []struct {
+		body string
+		want bool
+	}{
+		{`{"code":"11-128","msg":"request illegal","displayMsg":{"zh":"请求被拦截，请重新发送"}}`, true},
+		{`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`, true},
+		{`{"error":{"message":"Request blocked. Please send it again."}}`, true},
+		{`{"code":11001,"msg":"请求参数错误"}`, false},
+		// 11-128 也被内容审核复用：不带建议重发文案的不得重发（本仓既有
+		// content_blocked 用例就是 `{"code":11-128,"msg":"blocked by security policy"}`）。
+		{`{"code":11-128,"msg":"blocked by security policy"}`, false},
+		{`{"code":11140,"msg":"request illegal"}`, false},
+		{``, false},
+	}
+	for _, c := range cases {
+		if got := IsAdvisoryBlock(c.body); got != c.want {
+			t.Errorf("IsAdvisoryBlock(%q)=%v want %v", c.body, got, c.want)
+		}
+	}
+	// GatewayHint 接到 advisory 形态时要明确「换号无用」，而不是回中性 Kind 文案。
+	if got := GatewayHint(ErrAccountFault, cases[0].body, HintContext{}); got != "upstream's channel check rejected this request (11-128) even after automatic resends; retry the turn — switching accounts will not help" {
+		t.Errorf("advisory hint = %q", got)
 	}
 }

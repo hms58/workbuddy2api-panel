@@ -1,8 +1,10 @@
 package reqlog
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -201,5 +203,197 @@ func TestArchivePruneHonorsSize(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "requests-2026-09-22.jsonl" {
 		t.Fatalf("remaining = %+v, want newest file only", entries)
+	}
+}
+
+// 一条超长事件行不能把整个视图读废。
+//
+// 现场：开启 logging.request_archive_context 后，带 base64 图片的请求把 Event.Context
+// 撑到 1,098,299 字节；旧实现用 bufio.Scanner（上限 1<<20），超限时 readFile 直接把
+// bufio.ErrTooLong 上抛，面板「请求事件日志」整页 500，导出 JSON 也废。
+//
+// 现在：超长行只丢这一行，同文件里其它事件照常返回，并给出跳过条数。
+func TestReadFileSkipsOversizedLine(t *testing.T) {
+	old := eventLineMaxBytes
+	eventLineMaxBytes = 4 << 10 // 测试用的小上限，免得造 16 MB 文件
+	defer func() { eventLineMaxBytes = old }()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "requests-2026-11-03.jsonl")
+	base := time.Date(2026, 11, 3, 10, 0, 0, 0, time.Local)
+
+	var b strings.Builder
+	appendEvent := func(e Event) {
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		b.Write(raw)
+		b.WriteByte('\n')
+	}
+	appendEvent(Event{Time: base, RequestID: "before", Status: 200, OK: true, Outcome: OutcomeSuccess})
+	// 模拟「开了上下文归档 + 请求带图」：Context 是 8 KB 的 base64 串，整行远超上限。
+	appendEvent(Event{
+		Time: base.Add(time.Second), RequestID: "huge", Status: 200, OK: true, Outcome: OutcomeSuccess,
+		Context: json.RawMessage(`"` + strings.Repeat("A", 8<<10) + `"`),
+	})
+	appendEvent(Event{Time: base.Add(2 * time.Second), RequestID: "after", Status: 200, OK: true, Outcome: OutcomeSuccess})
+
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	rows, skipped, err := readFile(path, Filter{})
+	if err != nil {
+		t.Fatalf("readFile 返回错误（整页会 500）：%v", err)
+	}
+	if skipped != 1 {
+		t.Fatalf("skipped = %d, want 1", skipped)
+	}
+	if len(rows) != 2 || rows[0].RequestID != "before" || rows[1].RequestID != "after" {
+		t.Fatalf("rows = %+v, want before + after（超长行只丢自己）", rows)
+	}
+}
+
+// 没超上限的长行（这里 8 KB > 2 KB 上限之外的对照组）必须正常解析：
+// 上限只是防病态输入，不是把「大一点但正常」的事件也丢掉。
+func TestReadFileKeepsLargeButAllowedLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "requests-2026-11-03.jsonl")
+	ctx := json.RawMessage(`"` + strings.Repeat("A", 512<<10) + `"`)
+	e := Event{
+		Time:      time.Date(2026, 11, 3, 11, 0, 0, 0, time.Local),
+		RequestID: "big", Status: 200, OK: true, Outcome: OutcomeSuccess, Context: ctx,
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	rows, skipped, err := readFile(path, Filter{})
+	if err != nil || skipped != 0 || len(rows) != 1 || rows[0].RequestID != "big" {
+		t.Fatalf("rows=%d skipped=%d err=%v，512 KB 的行在 16 MB 上限下应照常读到", len(rows), skipped, err)
+	}
+}
+
+// 对话级归集：同一会话键跨请求加总；没有键的事件进「未归属」；来源进聚合键，
+// 客户端声明与网关派生的同形键不能被并成一笔。
+func TestConversationsAggregateByKey(t *testing.T) {
+	dir := t.TempDir()
+	r := New(Config{Enabled: true, Dir: dir, MaxBytes: 1 << 20, RetentionDays: 7})
+	base := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for _, e := range []Event{
+		{Time: base, RequestID: "1", Model: "glm-5.3", ModelEff: "glm-5.3-sg", Account: "甲(uid00001)",
+			Status: 200, OK: true, Outcome: OutcomeSuccess,
+			PromptTokens: 100, CompletionTokens: 20, Credit: 1.5, HasCredit: true,
+			ConversationKey: "c-1", ConversationSource: ConversationSourceID},
+		{Time: base.Add(time.Minute), RequestID: "2", Model: "glm-5.3", Account: "乙(uid00002)",
+			Status: 500, Outcome: OutcomeHTTPError,
+			PromptTokens: 10, CompletionTokens: 5,
+			ConversationKey: "c-1", ConversationSource: ConversationSourceID},
+		{Time: base.Add(2 * time.Minute), RequestID: "3", Status: 200, OK: true, Outcome: OutcomeSuccess,
+			ConversationKey: "d-same", ConversationSource: ConversationSourceDerived},
+		{Time: base.Add(3 * time.Minute), RequestID: "4", Status: 200, OK: true, Outcome: OutcomeSuccess,
+			ConversationKey: "d-same", ConversationSource: ConversationSourceKey},
+		{Time: base.Add(4 * time.Minute), RequestID: "5", Status: 200, OK: true, Outcome: OutcomeSuccess},
+	} {
+		r.Record(e)
+	}
+	r.Close()
+
+	rep, err := r.Conversations(Filter{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Enabled {
+		t.Fatalf("归档开启时 Enabled 应为 true: %+v", rep)
+	}
+	// 3 笔：c-1、派生 d-same、声明 d-same；第 5 条没有会话键。
+	if rep.ConversationsTotal != 3 || len(rep.Conversations) != 3 {
+		t.Fatalf("conversations = %+v, total = %d, want 3 笔", rep.Conversations, rep.ConversationsTotal)
+	}
+	if rep.Unattributed.Requests != 1 || rep.ScannedEvents != 5 {
+		t.Fatalf("unattributed = %+v, scanned = %d", rep.Unattributed, rep.ScannedEvents)
+	}
+
+	bySource := map[string]Conversation{}
+	for _, c := range rep.Conversations {
+		bySource[c.Source] = c
+	}
+	idConv, ok := bySource[ConversationSourceID]
+	if !ok {
+		t.Fatalf("缺少 conversation_id 来源的归集行: %+v", rep.Conversations)
+	}
+	if idConv.Requests != 2 || idConv.Errors != 1 ||
+		idConv.PromptTokens != 110 || idConv.CompletionTokens != 25 || idConv.TotalTokens != 135 ||
+		idConv.Credit != 1.5 || idConv.CreditSamples != 1 {
+		t.Fatalf("c-1 合计 = %+v", idConv)
+	}
+	if !idConv.LastSeen.Equal(base.Add(time.Minute)) || !idConv.FirstSeen.Equal(base) {
+		t.Fatalf("c-1 首末时间 = %v / %v", idConv.FirstSeen, idConv.LastSeen)
+	}
+	if len(idConv.Accounts) != 2 {
+		t.Fatalf("c-1 账号 = %v, want 两个", idConv.Accounts)
+	}
+	if len(idConv.Models) != 2 || idConv.Models[0] != "glm-5.3" || idConv.Models[1] != "glm-5.3-sg" {
+		t.Fatalf("c-1 模型 = %v, want [glm-5.3 glm-5.3-sg]", idConv.Models)
+	}
+	if _, ok := bySource[ConversationSourceDerived]; !ok {
+		t.Fatalf("派生来源的 d-same 丢了: %+v", rep.Conversations)
+	}
+	if _, ok := bySource[ConversationSourceKey]; !ok {
+		t.Fatalf("声明来源的 d-same 被并进别的行: %+v", rep.Conversations)
+	}
+}
+
+// 归档关闭时归集返回 Enabled=false + 空列表（不是 error，也不是 null）。
+func TestConversationsArchiveDisabled(t *testing.T) {
+	r := New(Config{})
+	rep, err := r.Conversations(Filter{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Enabled || rep.Conversations == nil || len(rep.Conversations) != 0 {
+		t.Fatalf("归档关闭时应回 enabled=false + []: %+v", rep)
+	}
+}
+
+// 扫描预算用完后置 Partial，并只统计已读的较新文件——不能把没读的旧文件
+// 算成「已覆盖」。
+func TestConversationsPartialWhenBudgetExceeded(t *testing.T) {
+	dir := t.TempDir()
+	write := func(day string, e Event) {
+		raw, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "requests-"+day+".jsonl")
+		if err := os.WriteFile(path, append(raw, '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("2026-01-02", Event{Time: time.Date(2026, 1, 2, 10, 0, 0, 0, time.Local),
+		RequestID: "new", Status: 200, OK: true, Outcome: OutcomeSuccess, ConversationKey: "new"})
+	write("2026-01-01", Event{Time: time.Date(2026, 1, 1, 10, 0, 0, 0, time.Local),
+		RequestID: "old", Status: 200, OK: true, Outcome: OutcomeSuccess, ConversationKey: "old"})
+
+	old := conversationScanMaxBytes
+	conversationScanMaxBytes = 1
+	defer func() { conversationScanMaxBytes = old }()
+
+	r := New(Config{Enabled: true, Dir: dir, MaxBytes: 1 << 20, RetentionDays: 30})
+	defer r.Close()
+	rep, err := r.Conversations(Filter{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Partial {
+		t.Fatalf("预算超出时应置 Partial: %+v", rep)
+	}
+	if len(rep.Conversations) != 1 || rep.Conversations[0].Key != "new" {
+		t.Fatalf("只应归集已读的较新文件: %+v", rep.Conversations)
 	}
 }

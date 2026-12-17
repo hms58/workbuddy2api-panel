@@ -11,11 +11,13 @@ package panel
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,11 +26,12 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
+	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
 )
 
 const (
-	// clientUA 设备授权链路 UA（与授权链接 version 参数同源，官方口径集中在
-	// internal/loginsite，避免面板与 cmd/login 各写一份）。
+	// clientUA 保留仅为兼容既有测试引用；设备码端点实际 UA 按站点取
+	// （loginsite.Site.UserAgent → EndpointHeaders），登录链路已不再发 CodeBuddy CLI 串。
 	clientUA = loginsite.ClientUA
 )
 
@@ -90,16 +93,76 @@ func (e *loginEnvelopeError) Error() string {
 	return fmt.Sprintf("code=%d msg=%s", e.Code, e.Msg)
 }
 
-// loginHTTP 设备授权专用 client：短超时、无 cookie（每请求携带 state，无会话态）。
-var loginHTTP = &http.Client{Timeout: 30 * time.Second}
+// loginHTTP 设备授权专用 client：无 cookie（每请求携带 state，无会话态）。
+//
+// ⚠️ 为什么不能直接用默认 transport（2026-10-24 实案，处置与
+// internal/upstream/transport.go 同源）：
+// 默认 transport 会经 ALPN 协商出 HTTP/2，而本网络下容器 DNS（127.0.0.11）偶发
+// 「server misbehaving」并留下半死连接——半死 h2 流被复用时会一直等响应头，直到
+// 客户端**总超时**才报错：
+//
+//	auth state (upstream 0): Post "https://copilot.tencent.com/v2/plugin/auth/state?platform=CLI":
+//	context deadline exceeded (Client.Timeout exceeded while awaiting headers)
+//
+// 用户可见表现：国内版一直拿不到授权链接（国际版当时恰好没撞上抖动，看起来正常）；
+// 登录轮询走的 auth/token 是同一个 client，同样会卡——浏览器侧明明已登录成功，
+// 网关却迟迟检测不到，面板像卡死。
+//
+// 两层防护（与 newTransport 一致）：
+//   - TLS 层：空 TLSNextProto 真正禁 h2（必须 make 而非 nil；只设
+//     ForceAttemptHTTP2=false 无效，ALPN 仍会协商出 h2，见 transport.go 注释）；
+//   - 连接层：DialContext 8s 建连 + 15s keepalive、TLS 握手 8s、响应头 15s，
+//     让单次尝试在 ~15s 内失败而不是拖满 30s 总超时，配合下方 doJSON 重试。
+var loginHTTP = &http.Client{
+	Timeout: 30 * time.Second,
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+	},
+}
 
-func commonHeaders(req *http.Request, origin string) {
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Origin", origin)
-	req.Header.Set("Referer", origin+"/")
-	req.Header.Set("User-Agent", clientUA)
+// commonHeaders 设备码端点的公共头族（真机形态，见 loginsite.Site.EndpointHeaders）。
+//
+// 不再发 Origin / Referer / X-Requested-With：2026-10-30 双版本真机抓包显示这三条
+// 端点（auth/state、auth/token、login/account）由桌面端 node fetch 发出，恒无这三个头
+// ——浏览器同源语义只出现在「打开授权页」那一步，不在 API 调用上。
+//
+// 三端点的**差异头**（x-domain / x-no-* / x-device-token / Authorization）由
+// stateHeaders / tokenHeaders / accountHeaders 三个包装补，不要在这里抹平。
+func commonHeaders(req *http.Request, site loginSite) {
+	applyHeaders(req, site.EndpointHeaders())
+}
+
+// applyHeaders 把 map 头批量写到 req（空值跳过，避免发出空头）。
+func applyHeaders(req *http.Request, h map[string]string) {
+	for k, v := range h {
+		if v != "" {
+			req.Header.Set(k, v)
+		}
+	}
+}
+
+// stateHeaders POST /v2/plugin/auth/state 的头族（含 x-device-token 与哨兵）。
+func stateHeaders(site loginSite, deviceToken string) map[string]string {
+	return site.HeadersForState(deviceToken)
+}
+
+// tokenHeaders GET /v2/plugin/auth/token 的头族（真机唯一不带 x-domain 的端点）。
+func tokenHeaders(site loginSite) map[string]string {
+	return site.HeadersForToken()
+}
+
+// accountHeaders GET /v2/plugin/login/account 的头族（带 Bearer，x-no-authorization 缺席）。
+func accountHeaders(site loginSite, accessToken string) map[string]string {
+	return site.HeadersForAccount(accessToken)
 }
 
 // validUID 校验上游返回的 uid 是否可安全用于拼文件名。
@@ -126,17 +189,48 @@ type apiEnvelope struct {
 	Data json.RawMessage `json:"data"`
 }
 
-// doJSON 发一次 JSON 请求并解信封。origin 为 Origin/Referer 基础域（随 realm 切）。
-func doJSON(method, fullURL, bearer string, body io.Reader, origin string) (json.RawMessage, int, error) {
-	req, err := http.NewRequest(method, fullURL, body)
+// loginAttempts 单次登录步骤的传输层重试次数（只对「一个 HTTP 响应都没拿到」的
+// 失败重试）。理由见 loginHTTP：容器 DNS 偶发 server misbehaving，单发失败不该让
+// 用户从头再点一遍；且三步都可安全重发（auth/state 重签一个 state、旧 state 由
+// loginTTL 回收；token/account 是只读查询）。已拿到响应（业务错误如 token 的
+// 11217 "login ing"、或 HTTP 4xx/5xx）绝不重试——那是确定结果，重试只会拖慢轮询。
+const loginAttempts = 3
+
+// doJSON 发一次 JSON 请求并解信封，遇纯传输失败按 loginAttempts 重试。
+// site 决定头族与 UA（真机形态，见 commonHeaders）；extra 为端点差异头
+// （state 的 x-device-token / 哨兵、account 的 Bearer 等），在公共头之后覆盖写入，
+// nil 表示只发公共头。body 用 []byte 以便重放。route 决定出站出口（见 loginRoute）。
+func doJSON(route loginRoute, method, fullURL string, extra map[string]string, body []byte, site loginSite) (json.RawMessage, int, error) {
+	var lastErr error
+	for attempt := 0; attempt < loginAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 400 * time.Millisecond)
+		}
+		data, status, err := doJSONOnce(route, method, fullURL, extra, body, site)
+		if err == nil {
+			return data, status, nil
+		}
+		if status != 0 {
+			return nil, status, err // 上游已应答：确定结果，不重试
+		}
+		lastErr = err
+	}
+	return nil, 0, lastErr
+}
+
+// doJSONOnce 单次尝试（不做重试）。
+func doJSONOnce(route loginRoute, method, fullURL string, extra map[string]string, body []byte, site loginSite) (json.RawMessage, int, error) {
+	var rdr io.Reader
+	if body != nil {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequest(method, fullURL, rdr)
 	if err != nil {
 		return nil, 0, err
 	}
-	commonHeaders(req, origin)
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-	resp, err := loginHTTP.Do(req)
+	commonHeaders(req, site)
+	applyHeaders(req, extra)
+	resp, err := route.do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -162,6 +256,100 @@ func loginDeviceNonce() string {
 	return strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_NONCE"))
 }
 
+// loginDeviceToken 设备风控 token（X-Device-Token），用于 auth/state 的出站头。
+//
+// 真机（CN / GL 同形）该头恒为 `v3:<base64…>` 形态，由客户端 qimei 组件
+// 本地生成后加密上报，**不是**能从 machineId 推导出来的东西。网关拿不到就返回空串，
+// 调用方据此不发该头——伪造一个假 token 比缺这个头更容易被判定为非客户端。
+//
+// 取值来源（按优先级）：
+//
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
+//	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出）
+func loginDeviceToken() string {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); v != "" {
+		return v
+	}
+	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	return ""
+}
+
+// loginRoute 一次登录（加号）的出站出口。零值 = 直连（loginHTTP 原样出网）；
+// proxyID 非空 = 这次登录的每个端点都钉在该节点上，落盘后写成该号的固定绑定。
+type loginRoute struct {
+	pool    *proxypool.Manager
+	proxyID string
+}
+
+// do 发一次登录请求：没钉节点就走 loginHTTP 的直连传输，否则经指定节点。
+//
+// 经代理时用的是该节点的传输层（与其它出站同一套 TLS 指纹、超时与连接池），
+// 不再沿用 loginHTTP 的 Go 原生握手：代理隧道上必须由我们自己的指纹拨号，
+// 否则 net/http 会改用它的原生 CONNECT 握手（见 proxypool.transportLocked）。
+// 直连分支原样保留 loginHTTP——那套「禁 h2 + 分档超时」是 2026-10-24 的实案结论
+// （默认 transport 的半死 h2 流会让登录卡到总超时），一个字节都不能丢。
+func (r loginRoute) do(req *http.Request) (*http.Response, error) {
+	if r.pool == nil || r.proxyID == "" {
+		return loginHTTP.Do(req)
+	}
+	return r.pool.DoPinned(loginHTTP, req, r.proxyID)
+}
+
+// pickLoginRoute 给这次加号选出口：号池里有启用节点就随机钉一条。
+//
+// 返回零值（直连）只有两种情况：池里一条启用节点都没有，或运维用
+// features.login_bind_proxy 显式关掉了这条能力。其余情况一律经代理——
+// 登录是整条链路里最不该露机房 IP 的一步，也是唯一「还没有 uid 可查绑定」
+// 的一步（selectLocked 的三档查表在这里全落空，所以必须另行选）。
+func (p *Panel) pickLoginRoute() loginRoute {
+	if p.cfg.ProxyPool == nil || !p.loginBindEnabled() {
+		return loginRoute{}
+	}
+	id := p.cfg.ProxyPool.PickForLogin()
+	if id == "" {
+		log.Printf("panel: 号池没有启用中的出口，本次登录走直连（先用面板加节点可避免）")
+		return loginRoute{}
+	}
+	return loginRoute{pool: p.cfg.ProxyPool, proxyID: id}
+}
+
+// loginBindEnabled 加号是否绑定号池出口（features.login_bind_proxy，缺省 true）。
+//
+// 快照里存的是取反的 LoginBindOff，这样零值 = 开启：没接 livecfg 的裸用路径与
+// 单测不必初始化就保持「绑定」这一默认行为。
+func (p *Panel) loginBindEnabled() bool {
+	if p.cfg.Live == nil {
+		return true
+	}
+	return !p.cfg.Live.Load().LoginBindOff
+}
+
+// loginRouteLabel 出口的可读描述（日志与响应回显用，不含凭据）。
+func (p *Panel) loginRouteLabel(r loginRoute) string {
+	if r.pool == nil || r.proxyID == "" {
+		return "直连"
+	}
+	if name := r.pool.NodeLabel(r.proxyID); name != "" {
+		return "代理 " + name
+	}
+	return "代理"
+}
+
+// bindLoginProxy 把新号钉在本次登录用的节点上（固定绑定，压过 realm 默认与随机池）。
+//
+// 失败只记日志、不判登录失败：凭据已经落盘，号是可用的；绑定失败最多让它按
+// realm 默认出网，用户还能在面板里手动补一次。
+func bindLoginProxy(m *proxypool.Manager, uid, proxyID string) error {
+	if m == nil || uid == "" || proxyID == "" {
+		return nil
+	}
+	return m.Bind(uid, proxypool.Binding{Mode: "fixed", ProxyID: proxyID})
+}
+
 // loginStart 发起设备授权：POST auth/state 拿授权 URL。
 // body 可带 {"site":"cn"|"intl"|"workbuddy"}（官方域表，缺省 cn）；
 // 兼容老前端 {"realm":"global"} → 旧桌面端 workbuddy.ai（零回归）。
@@ -182,8 +370,12 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	epState, _, _, origin := loginEndpointsFor(site)
-	data, status, err := doJSON(http.MethodPost, epState, "", bytes.NewReader([]byte("{}")), origin)
+	epState, _, _, _ := loginEndpointsFor(site)
+	// 出口先定下来：auth/state 就是加号的第一个出站，直连与经代理在这里分岔，
+	// 后面 token/account 必须与它同一条（见 loginRoute）。
+	route := p.pickLoginRoute()
+	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 四个 x-no-*。
+	data, status, err := doJSON(route, http.MethodPost, epState, stateHeaders(site, loginDeviceToken()), []byte("{}"), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -197,7 +389,7 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 对齐官方：授权链接补 version（workbuddy 域再加设备 nonce）。
-	st.AuthURL = loginsite.DecorateAuthURL(st.AuthURL, site, loginDeviceNonce())
+	st.AuthURL = loginsite.DecorateAuthURL(st.AuthURL, site, loginDeviceNonce(), loginsite.NewLoginSessionID())
 	p.loginMu.Lock()
 	// 顺手回收过期会话，防"开弹窗走开"的 state 滞留。
 	for s, sess := range p.logins {
@@ -205,10 +397,12 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: site.Realm, site: site.ID}
+	p.logins[st.State] = loginSession{created: time.Now(), realm: site.Realm, site: site.ID, proxyID: route.proxyID}
 	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s site=%s（state=%s...）", site.Realm, site.ID, st.State[:min(8, len(st.State))])
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": site.Realm, "site": site.ID})
+	log.Printf("panel: 发起 OAuth 添加账号 realm=%s site=%s 出口=%s（state=%s...）",
+		site.Realm, site.ID, p.loginRouteLabel(route), st.State[:min(8, len(st.State))])
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State,
+		"realm": site.Realm, "site": site.ID, "proxy": p.loginRouteLabel(route)})
 }
 
 // logPollOnce 上游轮询结果变了才落一行日志（state 前缀 + 上游原文）。
@@ -265,13 +459,17 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		p.loginMu.Unlock()
 	}()
-	_, epToken, epAcct, origin := loginEndpointsFor(siteOrDefault(sess.site))
+	pollSite := siteOrDefault(sess.site)
+	_, epToken, epAcct, _ := loginEndpointsFor(pollSite)
+	// 与 loginStart 同一条出口：auth/state 在 A 出口签发、token/account 从 B 出口取，
+	// 在上游看来是两次无关的访问（同一 state 换了来源 IP）。
+	route := loginRoute{pool: p.cfg.ProxyPool, proxyID: sess.proxyID}
 
 	// auth/token 是权威登录状态端点。官方码表语义：
 	//   11217（RetryFetchToken）→ 还没登完，继续轮询；
 	//   12005/11212/11216（席位满/许可证过期/试用到期）→ 终态，立刻把上游 msg
 	//   抛给前端并停轮询（官方 SignLicenseError 行为），不再空转到 TTL。
-	tokRaw, _, err := doJSON(http.MethodGet, epToken+state, "", nil, origin)
+	tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite), nil, pollSite)
 	if err != nil {
 		var envErr *loginEnvelopeError
 		if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
@@ -311,7 +509,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := doJSON(http.MethodGet, epAcct+state, tok.AccessToken, nil, origin)
+	acctRaw, _, errAcct := doJSON(route, http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {
@@ -374,13 +572,28 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// CN 也显式补 realm 键（幂等），让 auth 文件形态统一（与 LoadDir 存量迁移对齐）。
 		_, _ = a.BackfillRealm()
 	}
-	if err := a.SaveAtomic(); err != nil {
-		writeErr(w, http.StatusInternalServerError, "save auth: "+err.Error())
+	// 落盘 + 入池与目录热重载串行化（issue #199 风险 3）：登录刚写出半份文件时
+	// 若正好被重载扫到，该账号会被判成「解析失败」进而在本轮拒绝删除——不会丢，
+	// 但这一轮的 upsert 顺序可能反过来把旧凭证盖回来。持同一把锁就没有这个窗口。
+	isNewAccount, saveErr := p.saveLoginAuth(a)
+	if saveErr != nil {
+		writeErr(w, http.StatusInternalServerError, "save auth: "+saveErr.Error())
 		return
 	}
-	isNewAccount := p.cfg.Pool.AuthByUID(acct.UID) == nil
-	p.cfg.Pool.Add(a)
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
+
+	// 出口随号落定：这次登录用的节点立刻写成该号的固定绑定，下面的注册激活/签到/
+	// 余额刷新以及之后的一切任务都跟着它走。顺序不能挪到这些调用之后——它们本身就
+	// 是出站请求，晚一步就等于「登录藏了 IP、紧接着用机房 IP 做第一件事」。
+	bound := ""
+	if route.proxyID != "" {
+		if err := bindLoginProxy(p.cfg.ProxyPool, acct.UID, route.proxyID); err != nil {
+			log.Printf("panel: 登录出口绑定失败 uid=%s proxy=%s: %v", acct.UID, route.proxyID, err)
+		} else {
+			bound = p.loginRouteLabel(route)
+			log.Printf("panel: 登录出口已绑定 uid=%s → %s（此后任务/聊天共用该出口）", acct.UID, bound)
+		}
+	}
 
 	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。
 	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
@@ -404,10 +617,11 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		} else if claimed {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
 		}
-	} else if !a.IsEnterprise() {
-		// 企业版跳过签到：上游 POST /v2/billing/meter/daily-checkin 对企业号
-		// 400 code 10001「企业账号不支持该操作」，发了只会把该错误写进登录返回。
-		// 下方 UserResource 余额查询照常（企业额度走 get-enterprise-user-usage 口径）。
+	} else if a.SupportsPersonalGrowth() {
+		// 无个人成长体系的账号跳过签到：企业号上游 400 code 10001「企业账号不支持该
+		// 操作」，静态 API Key（ck_/pt_）根本没有个人账号身份——发了只会把错误写进登录
+		// 返回。判据与 import / 签到端点 / 成长任务同一把闸（SupportsPersonalGrowth），
+		// 不再单看 IsEnterprise 而漏掉 API Key。下方 UserResource 余额查询照常。
 		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
 			checkinMsg = err.Error()
 		}
@@ -440,7 +654,26 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		"credits_total":   total,
 		"checkin_message": checkinMsg,
 		"balance_error":   balanceErr,
+		"proxy":           bound,
 	})
+}
+
+// saveLoginAuth 登录结果落盘并入池，返回登录的是否池里原本没有的号。
+// 落盘与入池在 reloadMu 内，与账号目录热重载串行。「是否新号」必须在 Add 之前判，
+// 否则恒为 false，新号的后台任务永远不启动。
+func (p *Panel) saveLoginAuth(a *auth.Auth) (isNew bool, err error) {
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
+	isNew = p.cfg.Pool.AuthByUID(a.UID) == nil
+	if err := a.SaveAtomic(); err != nil {
+		return false, err
+	}
+	p.cfg.Pool.Add(a)
+	// 登录成功本身就是「RT 链路重新被证明」：撤掉重登前挂上的不可续期标记与 12153
+	// 连坐计数。Add 对已在池的号是原地复用旧 entry，不撤的话面板会一直显示
+	// 「不可续期」，甚至因此被保活排除在外，永远等不到能清它的那次 refresh（issue #370）。
+	p.cfg.Pool.ClearSessionDead(a.UID)
+	return isNew, nil
 }
 
 // joinMsg 拼接 login 完成后的提示消息（多段用「；」连接，空段跳过）。

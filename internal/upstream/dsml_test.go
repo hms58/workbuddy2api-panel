@@ -303,6 +303,8 @@ func TestMarkupRepairRealLeakedSample(t *testing.T) {
 
 // TestMarkupRepairByteEquivalence 是修复层最重要的一条不变量：不转换时，透出字节
 // 与输入逐字节相同；转换时，透出字节等于「输入去掉被转换的标记块」。
+// 唯一的例外是「整行只有闭标签」的残片：那是上游丢了包裹头留下的垃圾，主动剪掉
+// （issue #346，见 TestMarkupRepairDropsOrphanCloseTags）。
 func TestMarkupRepairByteEquivalence(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -540,5 +542,119 @@ func TestMarkupRepairDisabled(t *testing.T) {
 		if out != in || len(calls) != 0 || r.Flush() != "" {
 			t.Fatalf("禁用时应恒等透传: out=%q calls=%d", out, len(calls))
 		}
+	}
+}
+
+// 缺外层 calls 包裹的 invoke 块：现在不转换（照旧原文透出），但必须被数出来——
+// 这是「该不该写转换分支」的唯一证据来源。
+func TestMarkupRepairCountsOrphanInvoke(t *testing.T) {
+	orphan := "<" + markupPipe + "DSML" + markupPipe + ` invoke name="read_file">` +
+		"<" + markupPipe + "DSML" + markupPipe + ` parameter name="path" string="true">/a` +
+		"</" + markupPipe + "DSML" + markupPipe + " parameter>" +
+		"</" + markupPipe + "DSML" + markupPipe + " invoke>"
+
+	r := NewMarkupRepair(nil, true)
+	out, calls := r.Feed("前面一句\n" + orphan + "\n后面一句")
+	if len(calls) != 0 {
+		t.Fatalf("没包裹的块不该被转换，实际 %+v", calls)
+	}
+	if !strings.Contains(out, `invoke name="read_file"`) {
+		t.Fatalf("原文必须逐字节透出，实际 %q", out)
+	}
+	if r.Orphan() != 1 {
+		t.Fatalf("应数到 1 处孤儿 invoke，实际 %d", r.Orphan())
+	}
+
+	// 带包裹的正常块：转换成功，且不算孤儿。
+	ok := markupOpen + `<` + markupPipe + "DSML" + markupPipe + ` invoke name="read_file">` +
+		"</" + markupPipe + "DSML" + markupPipe + " invoke>" + markupClose
+	r2 := NewMarkupRepair(map[string]bool{"read_file": true}, false)
+	_, calls2 := r2.Feed(ok)
+	if len(calls2) != 1 {
+		t.Fatalf("带包裹的应转换 1 条，实际 %+v", calls2)
+	}
+	if r2.Orphan() != 0 {
+		t.Fatalf("带包裹的不该算孤儿，实际 %d", r2.Orphan())
+	}
+}
+
+// --- 孤立闭标签残片（issue #346）---------------------------------------------
+
+// chunkingsOf 返回整条 / 逐字节 / 错位步长三种切法：上游会把标记切在两个 delta 之间。
+func chunkingsOf(in string, step int) map[string][]string {
+	out := map[string][]string{"whole": {in}}
+	byByte := make([]string, 0, len(in))
+	for i := 0; i < len(in); i++ {
+		byByte = append(byByte, in[i:i+1])
+	}
+	out["byByte"] = byByte
+	byStep := make([]string, 0, len(in)/step+1)
+	for i := 0; i < len(in); i += step {
+		end := i + step
+		if end > len(in) {
+			end = len(in)
+		}
+		byStep = append(byStep, in[i:end])
+	}
+	out["step"] = byStep
+	return out
+}
+
+// TestMarkupRepairDropsOrphanCloseTags 上游丢了外层开标签、只剩两个闭标签（issue #346）：
+// 这种残片没有可解析的调用头，客户端也执行不了，不得作为正文透出。
+func TestMarkupRepairDropsOrphanCloseTags(t *testing.T) {
+	head := "先看一下仓库结构。\n"
+	in := head + markupInvokeClose + "\n" + markupClose
+	for name, chunks := range chunkingsOf(in, 7) {
+		out, calls := repairAll(testTools, chunks)
+		if out != head {
+			t.Fatalf("%s: 残片应被剪干净\nwant %q\ngot  %q", name, head, out)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("%s: 残片不该还原出调用，实际 %+v", name, calls)
+		}
+	}
+
+	// 报告里的真实形态：残片前面带一个空行（剥完剩这个换行，不算多余输出）。
+	real := "\n" + markupInvokeClose + "\n" + markupClose
+	out, _ := repairAll(testTools, []string{real})
+	if strings.Contains(out, "DSML") {
+		t.Fatalf("真实形态的残片没剪干净: %q", out)
+	}
+}
+
+// TestMarkupRepairKeepsResidueInProse 正文中间引述这段语法时逐字节透传，不得改写。
+func TestMarkupRepairKeepsResidueInProse(t *testing.T) {
+	in := "收尾那一行写成 " + markupClose + " 就可以了，别改。"
+	for name, chunks := range chunkingsOf(in, 5) {
+		out, _ := repairAll(testTools, chunks)
+		if out != in {
+			t.Fatalf("%s: 正文中间的标记不得改写\nwant %q\ngot  %q", name, in, out)
+		}
+	}
+}
+
+// TestMarkupRepairResidueCounter 残片计数：开头几行在 Feed 里剪，最后一行在 Flush 里剪。
+func TestMarkupRepairResidueCounter(t *testing.T) {
+	r := NewMarkupRepair(testTools, false)
+	if _, calls := r.Feed(markupInvokeClose + "\n" + markupClose); len(calls) != 0 {
+		t.Fatalf("不该还原出调用，实际 %+v", calls)
+	}
+	if got := r.Residue(); got != 1 {
+		t.Fatalf("Feed 后应剪掉 1 行，实际 %d", got)
+	}
+	if tail := r.Flush(); tail != "" {
+		t.Fatalf("Flush 后不该有残留，实际 %q", tail)
+	}
+	if got := r.Residue(); got != 2 {
+		t.Fatalf("Flush 后应累计剪掉 2 行，实际 %d", got)
+	}
+
+	// 正常流与「invoke 头在、包裹不在」的形态都不算残片（那是 Orphan 的口径）。
+	r2 := NewMarkupRepair(nil, true)
+	r2.Feed("普通一句话\n")
+	r2.Flush()
+	if got := r2.Residue(); got != 0 {
+		t.Fatalf("正常正文不该算残片，实际 %d", got)
 	}
 }

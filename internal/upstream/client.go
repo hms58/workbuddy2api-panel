@@ -4,12 +4,16 @@ package upstream
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -20,10 +24,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/andybalholm/brotli"
+
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/cst"
-	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
+	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
+	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
 // ErrKind 错误分类，pool 据此决定冷却时长。
@@ -39,14 +47,16 @@ const (
 	ErrContentBlocked                   // 内容策略拦截（400 + 审核文案）→ 不罚账号，走降级重试
 	ErrBadParams                        // 请求体解析失败（400 + Unmarshal chat params failed / 11101）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrAccountFault                     // 账号级授权/配额故障（11140 request illegal / 14017 trial not activated）→ 冷却轮换，不无限重试
-	ErrModelBlocked                     // 11102「该后端无此模型」→ (账号,模型) 负缓存避让，切模型/切账号
+	ErrModelBlocked                     // 11158「该账号类型无权使用该模型」→ (账号,模型) 负缓存避让，切到有权限的号
+	ErrModelMissing                     // 11102/14401「该模型 id 在上游不存在」→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrWafBlock                         // 403 + 非业务信封体（APISIX WAF 拦截页/空体）→ 账号软冷却 + 抖动退避
 	ErrPromptTooLong                    // 11115「prompt is too long」→ 请求级错误（上下文超限是请求的问题非账号的问题）：不罚号、不轮转，末端透传原文
 	ErrImageInvalid                     // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	ErrModelParamInvalid                // 11133「参数被模型供应商拒绝」（缺/空 messages、模型不支持图片等）→ 请求级错误：不罚号、不轮转，末端 400 透传原文
 	ErrClient                           // 其他 4xx / 业务错误
-	ErrUpstreamBusy                     // 6020「queue.waiting.title」/ 6021「queue.full.title」渠道级排队/队列满 → 上游容量信号：不罚号、不轮转，末端 503 透传原文
+	ErrUpstreamBusy                     // 6020/6021 排队满、11134「供应商过载」→ 上游容量信号：不罚号、保留会话粘性，末端 429 + Retry-After 透传原文
 	ErrToolMismatch                     // 11148「tool calls and tool results do not match」 → 请求内容级配对断裂：不罚号、不轮转，末端 400 透传原文
+	ErrEmptyContent                     // 11151「a message has empty content」→ 请求内容级空段（出站已补位，这里是兜底）：不罚号、不轮转，末端 400 透传原文
 )
 
 func (k ErrKind) String() string {
@@ -67,6 +77,8 @@ func (k ErrKind) String() string {
 		return "bad_params"
 	case ErrModelBlocked:
 		return "model_blocked"
+	case ErrModelMissing:
+		return "model_missing"
 	case ErrWafBlock:
 		return "waf_block"
 	case ErrPromptTooLong:
@@ -83,6 +95,8 @@ func (k ErrKind) String() string {
 		return "upstream_busy"
 	case ErrToolMismatch:
 		return "tool_mismatch"
+	case ErrEmptyContent:
+		return "empty_content"
 	default:
 		return "none"
 	}
@@ -92,12 +106,18 @@ func (k ErrKind) String() string {
 type Error struct {
 	Kind   ErrKind
 	Status int
-	Msg    string
+	// Code 上游业务信封里的 code（"code":11353 之类）。目前只有 embeddings 链路填 ——
+	// 面板日志要能分清「输入过大(11353)」和「坏音频(15053)」，而诊断只记码不记正文。
+	Code int
+	Msg  string
 	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
 	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
 	// 冷却时长回落调用方计算值。挂载点选在 Error 信封：Kind 决定「罚不罚」，
 	// RetryAfter 决定「罚多久」，同为上游响应的一等公民。
 	RetryAfter time.Duration
+	// Bare500 无业务码的裸 HTTP 500（body 非 JSON 信封或缺 code/0）：
+	// 网关/会话侧瞬时不可用，不是账号的错——调用方只换号不罚号（hub 5c004c91d）。
+	Bare500 bool
 }
 
 func (e *Error) Error() string {
@@ -215,6 +235,32 @@ func isPromptTooLongStatus(status int) bool {
 // 网络层/解析层错误不在此识别（见 IsAlreadyCheckin）。
 var alreadyCheckinMarkers = []string{"已签到", "already"}
 var badParamsMarkerCode = `"code":11101`
+var badParamsMarkerFuncParams = `invalid function call parameters`
+var badParamsMarkerFuncParamsAlt = `invalid_function_parameters`
+
+// badParamsMarkers11129 11129「invalid function call parameters」（displayMsg「工具定义不合规」）的文案
+// 形态，已小写化，与 strings.ToLower(body) 比对；中文原文无大小写，同样可比。业务码 11129 不在这里：
+// 走 hasBusinessCode（见 isToolSchemaRejected），容忍空白、字符串形态与嵌套。
+var badParamsMarkers11129 = []string{
+	badParamsMarkerFuncParams,
+	badParamsMarkerFuncParamsAlt,
+	"invalid_function_call_parameters",
+	"工具定义不合规",
+}
+
+// isToolSchemaRejected 判定「工具定义被上游整体拒收」：11129（schema 形态不合规，
+// displayMsg「工具定义不合规」）与 11152（工具名不合规或重名，displayMsg「工具名称
+// 不规范」）都属同一类——错在客户端声明的 tools，换任何账号都是同一处拒绝。
+// 业务码精确命中（容忍空白/字符串形态/嵌套），或文案命中（首帧 error 帧里 message
+// 可能是英文原文、下划线形态或中文 displayMsg）。lower 须为 strings.ToLower(body)。
+//
+// 11152 是 2026-11-18 真机实测补进来的：工具名带点/冒号/斜杠/CJK/空格、或两个同名
+// 工具，上游一律 400 11152。此前未登记 → 落到 Classify 通用 4xx 兜底 → ErrClient →
+// 喂连败、轮转全池、末端 503 no_healthy_account，把一个确定性请求错误伪装成账号故障。
+func isToolSchemaRejected(body, lower string) bool {
+	return hasBusinessCode(body, "11129") || hasBusinessCode(body, "11152") ||
+		containsAnyMarker(lower, badParamsMarkers11129)
+}
 
 // softRateResetLoc 上游 429 6004 文案中的重置时间固定按 UTC+8 解释（上游文案如此，
 // 与容器时区无关）。
@@ -343,6 +389,24 @@ func IsModelBlocked(status int, body string) bool {
 		strings.Contains(lowerMsg, modelForbiddenMsgMarker)
 }
 
+// IsModelMissing 报告 body 是否是「这个模型 id 在上游不存在」的确定性答复（11102 / 14401，
+// 见 modelBlockMsgMarkers）。
+//
+// 与 IsModelBlocked 的 11158「该账号类型无权限」必须分开处置（issue #280）：11158 换个有权限
+// 的号仍可能成功（实测 global:gpt-6-luna → 11158 not allowed for user type [personal_free_user]），
+// 11102 换了整池都是同一句（实测 display name "DeepSeek-V4.1-Flash" 三个号 4.1s 全 11102，
+// 换成 id "deepseek-v4.1-flash" 立刻 200）——换号只是白打全池。
+func IsModelMissing(status int, body string) bool {
+	if !IsModelBlocked(status, body) {
+		return false
+	}
+	code, msg := modelBlockFields(body)
+	if code == modelForbiddenCode || strings.Contains(strings.ToLower(msg), modelForbiddenMsgMarker) {
+		return false
+	}
+	return true
+}
+
 // modelBlockFields 提取顶层或 error 子对象中的业务 code 与消息。
 func modelBlockFields(body string) (code, msg string) {
 	var root map[string]any
@@ -366,6 +430,39 @@ func modelBlockFields(body string) (code, msg string) {
 		}
 	}
 	return code, msg
+}
+
+// HasAnyBusinessCode 报告响应体是否为带非零业务码的 JSON 信封（顶层或嵌套）。
+// 裸 500 的判据只认这个：无信封/无 code/code=0 都算「无业务码」。
+func HasAnyBusinessCode(body string) bool {
+	var root any
+	if err := json.Unmarshal([]byte(body), &root); err != nil {
+		return false
+	}
+	var walk func(any) bool
+	walk = func(value any) bool {
+		switch node := value.(type) {
+		case map[string]any:
+			if code, ok := node["code"]; ok && code != nil {
+				if s := strings.TrimSpace(fmt.Sprint(code)); s != "" && s != "0" {
+					return true
+				}
+			}
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		case []any:
+			for _, child := range node {
+				if walk(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(root)
 }
 
 // ModelBlockReasonFor 返回确定性模型拒绝对应的负缓存 reason（上游 PR #221）。
@@ -493,6 +590,48 @@ func ParseRetryAfter(h http.Header) (time.Duration, bool) {
 	return 0, false
 }
 
+// IsProviderOverloaded 报告 body 是否为 11134「模型供应商暂时不可用」。它与 6020/6021
+// 同归 ErrUpstreamBusy，但成因是供应商过载而不是排队：给客户端的文案要区分（队列满的
+// 措辞会让人去查排队），而且供应商过载时「换个模型」是有效出路，排队时不是。
+// 只认结构化 code，文案单独出现仍是普通 5xx。
+func IsProviderOverloaded(body string) bool { return hasBusinessCode(body, "11134") }
+
+// parseQueueRetryAfter 从排队/容量信封的 body 抽上游明示的重试等待时长。
+// 两种形态都认（整数秒，超 retryAfterSanity 按异常值封顶）：
+//
+//	6020/6021 排队：data.retry_after。2026-10-28 真机实测 429 + code 6020，data 含
+//	  queue_position/queue_size/retry_after/estimated_wait，头侧无等待信息。
+//	11134 供应商过载：retry_policy.retry_after。2026-11-07 生产实测 500 + code 11134，
+//	  retry_policy={retry:true,retry_after:N}，同样没有 Retry-After 头。
+//
+// ParseRetryAfter（只认头）拿不到这两处口径。只认结构化字段——msg 是 i18n 键无数值
+// 可解析，requestId 等恰好含数字的字段不误伤。解析不到返回 false，调用方回落本地兜底。
+func parseQueueRetryAfter(body []byte) (time.Duration, bool) {
+	var env struct {
+		Data struct {
+			RetryAfter int64 `json:"retry_after"`
+		} `json:"data"`
+		RetryPolicy struct {
+			RetryAfter int64 `json:"retry_after"`
+		} `json:"retry_policy"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return 0, false
+	}
+	secs := env.Data.RetryAfter
+	if secs <= 0 {
+		secs = env.RetryPolicy.RetryAfter
+	}
+	if secs <= 0 {
+		return 0, false
+	}
+	d := time.Duration(secs) * time.Second
+	if d > retryAfterSanity {
+		d = retryAfterSanity
+	}
+	return d, true
+}
+
 // isAllDigits 报告 s 是否为纯数字（前置快筛，免 strconv 之后再判语义）。
 func isAllDigits(s string) bool {
 	if s == "" {
@@ -572,8 +711,9 @@ func ParseRateReset(body string) (time.Time, bool) {
 // Classify 按 HTTP 状态码 + body 判定错误类别。
 //
 // 判定顺序自「严」到「宽」，每层的先后都有语义依据：
-//  0. 11102（IsModelBlocked）——「该后端无此模型」确定性答复，语义最具体，最先判
-//     （只认 400/404，429+11102 属限流语义走第 4 层）。
+//  0. 11102/14401（IsModelMissing）——「该模型 id 上游不存在」确定性答复，语义最具体，
+//     最先判（只认 400/404，429+11102 属限流语义走第 4 层）；11158「该账号类型无权限」
+//     紧随其后（IsModelBlocked），两者处置不同：前者请求级不轮转，后者换号。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
 //  2. sessionDeadMarkers —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
 //     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
@@ -609,10 +749,17 @@ func ParseRateReset(body string) (time.Time, bool) {
 //     错误/通用 4xx 之前，避免落 ErrClient 把健康号轮转一遍。
 //  12. 内容策略/参数错误/其他 4xx —— 通用兜底。
 func Classify(status int, body string) ErrKind {
-	// 11102「该后端无此模型」须最先判：它是「模型在后端不存在」的确定性答复，语义比
+	// 11102「该后端无此模型」须最先判：它是「模型在上游不存在」的确定性答复，语义比
 	// 计费/限流都更具体——若不先判，msg 里的 "service info not found" 会被更宽的
 	// 4xx 兜底归为 ErrClient（只换号不避让），该坏号会留在池内反复被选中。
+	// 归请求级（ErrModelMissing）而非 (账号,模型) 负缓存：模型 id 不存在时换遍全池是
+	// 同一句（issue #280 实测三号 4.1s 全 11102），轮转只是白打号。
 	// 只认 400/404（见 IsModelBlocked），429+11102 落下方 status==429 层走限流语义。
+	if IsModelMissing(status, body) {
+		return ErrModelMissing
+	}
+	// 11158「该账号类型无权使用该模型」保持 (账号,模型) 负缓存 + 换号：同模型在不同
+	// 账号类型上权限不同，换到有权限的号真能成功（见 IsModelMissing 注释的实测对照）。
 	if IsModelBlocked(status, body) {
 		return ErrModelBlocked
 	}
@@ -628,6 +775,12 @@ func Classify(status int, body string) ErrKind {
 		if strings.Contains(body, m) {
 			return ErrSessionDead
 		}
+	}
+	// 11140 的第二种形态（账号风控限制文书）：必须先于 accountFaultMarkers——它不带
+	// "request illegal" 字样，落下去会一路滑到通用 4xx 兜底（ErrClient，只换号不罚号），
+	// 于是同一请求顺着轮转把整池账号挨个送进风控。见 restrict.go。
+	if IsRestricted(body) {
+		return ErrAccountFault
 	}
 	for _, m := range accountFaultMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
@@ -648,6 +801,19 @@ func Classify(status int, body string) ErrKind {
 	// 任意状态码都认（防上游换状态码）；结构化 code 主判，requestId 等字段恰好
 	// 含 "6020"/"6021" 不误伤（hasBusinessCode 只认 "code": 键）。
 	if hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021") {
+		return ErrUpstreamBusy
+	}
+	// 11134「the model provider is temporarily unavailable, please retry later or
+	// switch to another model」：模型供应商侧过载，与账号健康无关（2026-11-07 生产实测
+	// 15 分钟内跨 6 个不同账号同时返回，issue #188）。
+	//
+	// 落 ErrServer 的代价是双向的：①按 5xx 喂熔断/降权（threshold 3 → 30m）把整片
+	// 健康号在高峰期打进冷却；②换号重试撞的是同一个 provider，白耗在途名额，且换号
+	// 打断 session_sticky 的账号级前缀缓存（上游 prompt cache 按账号隔离，同号 97–99%
+	// vs 换号 0–12%）。
+	// 归 ErrUpstreamBusy = 不罚号 + body 侧解析 retry_policy.retry_after 后不轮转，
+	// 与 6020/6021 同一族（上游容量信号，自带重试口径）。
+	if IsProviderOverloaded(body) {
 		return ErrUpstreamBusy
 	}
 	// status==429 先于 hardMarkers：限流响应 body 高频携带 "quota exceeded"/
@@ -688,6 +854,27 @@ func Classify(status int, body string) ErrKind {
 		strings.Contains(body, "工具调用与工具结果不匹配") {
 		return ErrToolMismatch
 	}
+	// 音色未配置（TTS 专用）：上游用 **500 外壳** + code 10000 报
+	// "get voice config failed: voice X not found in Rainbow"，2026-11-20 真号实测。
+	// 音色表是全局配置、与账号无关，同一请求换任何号都是同一句；落 ErrServer 会让
+	// 网关轮转全池并给健康号各记一笔连败（与 11103 同一条代价链）。归请求级。
+	if status >= 500 && strings.Contains(lower, "get voice config failed") {
+		return ErrBadParams
+	}
+	// 15053「ASR recognition failed」：上游 502 + 业务码，指**这段音频**识别不出来
+	// （2026-11-20 实测：裸 PCM 不带容器头必现）。同一个文件换号也是同一句，归请求级；
+	// 落 ErrServer 会为一段坏音频轮转全池并给健康号各记一笔连败。
+	if codeMarker(lower, "15053") {
+		return ErrBadParams
+	}
+	// 11353「TEI 嵌入后端 413（输入过大）」：上游把它套在 HTTP 500 外壳里当服务端错误。
+	// 触发条件由**请求内容**决定（同一 body 换任何账号都是同一句），归请求级；落
+	// ErrServer 会为一条超大 input 轮转全池并给健康号各记一笔连败 —— issue #290 实测
+	// 15 个坏请求熔断 11 个号 30 分钟。只认带 [413] 的形态：不带 413 的 11353 是 TEI
+	// 自身故障，仍按 5xx 处理（换号也是同一堵墙，但至少别把它当成请求的问题）。
+	if codeMarker(lower, "11353") && strings.Contains(lower, "[413]") {
+		return ErrBadParams
+	}
 	if status == http.StatusNotFound {
 		return ErrNotFound
 	}
@@ -722,6 +909,15 @@ func Classify(status int, body string) ErrKind {
 			}
 		}
 	}
+	// 11103「Backend [x] is not supported」：该模型的**上游后端未启用**（issue #280
+	// 实测：25 个号轮转 25 次全是同一句，上游自带 retry_policy.retry=false）。与
+	// 11102「该后端无此模型」不同——那不是账号权限问题，换遍全池结果一样，故不走
+	// ErrModelBlocked 的 (账号,模型) 负缓存避让，而归请求级零动作 + fail-fast 400：
+	// 落 ErrClient 的代价是每个健康号白记一笔连败，5 次达阈出池，末端 503
+	// no_healthy_account（把「换个模型」报成「账号都挂了」）。
+	if status == http.StatusBadRequest && hasBusinessCode(body, "11103") {
+		return ErrModelParamInvalid
+	}
 	// 11133「模型供应商拒绝了请求参数」（缺/空 messages、模型不支持图片、参数形态与
 	// 该模型版本不符等）与 11135 同族：确定性请求级错误，同一 body 换任何账号都会被
 	// 同一处拒绝（本仓 payload.go 实测：上游 GPT 系 max_tokens<16 → 400 code=11133，
@@ -732,6 +928,15 @@ func Classify(status int, body string) ErrKind {
 	// 不写第二份词表；hint 层的 11133 分支与本分类同源。
 	if status == http.StatusBadRequest && isModelParamInvalid(body) {
 		return ErrModelParamInvalid
+	}
+	// 11151「a message has empty content」：空 text 段被上游判为硬 400。出站前
+	// empty_text_part.go 已经补位（含「字符串被当 parts 嗅探」那种），到这里说明
+	// 补位没覆盖的形态（例如不经 payload 管线的端点），但它是**同一请求的错**：
+	// 换任何账号都会被同一处拒绝，轮转只会白打整池并喂连败。
+	// 只认结构化 code：文案 "empty content" 可能出现在用户自己的消息里，按词判会把
+	// 正常请求误分类成「不再轮转」。
+	if status == http.StatusBadRequest && hasBusinessCode(body, "11151") {
+		return ErrEmptyContent
 	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
 	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
@@ -748,7 +953,7 @@ func Classify(status int, body string) ErrKind {
 		// 请求体阶段，还没走到模型路由，所以"不同账号可能有不同模型权限"其实是
 		// 11102（ErrModelBlocked）的理由，那里已有 (账号,模型) 负缓存避让
 		// （吸收上游 fd5c5a6）。
-		if strings.Contains(body, badParamsMarkerMsg) || strings.Contains(body, badParamsMarkerCode) {
+		if strings.Contains(body, badParamsMarkerMsg) || strings.Contains(body, badParamsMarkerCode) || isToolSchemaRejected(body, lower) {
 			return ErrBadParams
 		}
 		return ErrClient
@@ -766,7 +971,8 @@ type apiEnvelope struct {
 
 // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
 type Client struct {
-	HTTP *http.Client
+	HTTP      *http.Client
+	ProxyPool *proxypool.Manager
 
 	// refreshMu 保护 refreshing/renewed 两张刷新表：
 	//   refreshing 同一个 refresh token 的在途刷新（并发调用共享结果）；
@@ -781,20 +987,57 @@ type Client struct {
 	imageMu     sync.Mutex
 	imageModels map[string][]ModelInfo
 
+	// paidVariantMu/paidVariants 付费变体旁路留存（ModelRateLimitCap.paidId，见
+	// clientpick.go）：客户端菜单把它们并进 freeId 那一行；面板单列、/v1/models 也单列（#310），并标
+	// paid_variant_of。
+	paidVariantMu sync.Mutex
+	paidVariants  map[string][]ModelInfo
+
 	// imageChargeMu/imageCharges 出图实扣分档观测（见 images.go 的 ImageChargeAgg）：
 	// 键 = 域:模型@尺寸/画质，值 = 该档的样本数/累计/最近一次。内存态，重启清零。
 	imageChargeMu sync.Mutex
 	imageCharges  map[string]ImageChargeAgg
 
+	// modelGoneMu/modelGone 实测「本域无此路由」的模型（14401/11102，见 MarkModelGone）：
+	// TTL 内不再从模型列表/媒体单列露出。内存态，重启清零。
+	modelGoneMu sync.Mutex
+	modelGone   map[string]time.Time
+
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
-	// 与 HTTP 共享同一个 *http.Transport 实例，连接池不重复。
+	// 与 HTTP 共享同一个基座 *http.Transport；按凭据派生的池见 connPools。
 	ChatHTTP *http.Client
+
+	// connPools 按账号凭据隔离的出站连接池（见 connpool.go）。
+	// nil 或关闭时回落 HTTP/ChatHTTP 自带的基座 Transport。
+	connPools *credPools
 
 	// HeaderTimeout 聊天 SSE 首字节前（响应头）超时；<=0 表示未设置（回落 HTTP.Timeout）。
 	HeaderTimeout time.Duration
+	// ModelHeaderTimeout 按模型覆盖 HeaderTimeout（键为裸模型名，可带 realm: 前缀）。
+	// 只在启动时注入；Transport 的 ResponseHeaderTimeout 置 0，由请求级定时器统一裁决，
+	// 否则「慢模型配 600s」会先被全局 300s 掐掉，配置等于没生效。
+	ModelHeaderTimeout map[string]time.Duration
 	// IdleTimeout 聊天 SSE 流中空闲超时；<=0 表示禁用空闲监控。
 	IdleTimeout time.Duration
+	// ModelIdleTimeout 按模型/档位覆盖 IdleTimeout：键为裸模型名（小写）或
+	// "model|effort"。只在启动时注入；命中优先于 IdleTimeout。
+	ModelIdleTimeout map[string]time.Duration
+
+	// BeforeDispatch 出站节拍钩子：真正发出请求前按账号 uid 调用一次（main 注入
+	// pool.DispatchWait）。nil = 不节流；实现必须尊重 ctx 且不得 panic。
+	// 返回实际等待时长，调用方忽略（仅供诊断）。挂在 do() 上，因此一次覆盖全部
+	// 账号感知出站点。
+	BeforeDispatch func(ctx context.Context, uid string) time.Duration
+
+	// TLSFingerprint 出站 ClientHello 指纹档位："node"（默认，复刻官方
+	// Node/OpenSSL 形态）或 "go"（crypto/tls 原生，排障/回滚用）。
+	// 空值等价 "node"。用 SetTLSFingerprint 改，别直接赋值——直接赋值不会
+	// 重建拨号闭包，等于没生效。
+	TLSFingerprint string
+	// dialer 出站拨号器（SetDNSDialer 会替换它）。存一份引用是为了让
+	// SetTLSFingerprint 能重建闭包时不丢失自定义 DNS。
+	dialer *net.Dialer
 
 	// DumpRequestMax 落盘文件里出站请求体片段的上限（字节）；0 = 默认 256 KB。
 	// 见 dump.go。
@@ -819,11 +1062,21 @@ type Client struct {
 	// 供出站请求体补默认 max_tokens：上游对缺失限额的请求套保守默认（实测
 	// 32000），Codex 等不发限额的客户端写大文件会被无声截断。与 efforts 共用锁。
 	modelMaxOut map[string]map[string]int64
+	// exclusive 该域里「免费号调不通」的模型（modelTiers 的 accessMode=exclusive）。
+	// 与 modelRates 同口径：目录刷新即整体替换，共用锁。
+	exclusive map[string]map[string]bool
+	// paidByUID 各账号「是不是付费号」（billing summary 的 IsPaidUser）。只在拿到
+	// 该字段时写入（目前只有 global 的 summary 给）；缺条目 = 不知道。
+	paidMu    sync.RWMutex
+	paidByUID map[string]bool
 
 	// globalModels 缓存 global 模型目录探测结果（1h TTL + 5min 负缓存；
 	// 探测与合并见 global_models.go）。目录权威 = 桌面端 UA 族，见该文件注释。
 	globalModels fetchGlobalModelsCache
 
+	// KeepRecentRounds 只保留最近 N 轮对话（prompt.keep_recent_rounds，issue #99）；
+	// 0 = 关闭。热改由面板保存配置触发，见 payload.go trimHistory。
+	KeepRecentRounds atomic.Int64
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
@@ -832,6 +1085,11 @@ type Client struct {
 	// 与上游既有行为一致）或 "identity"（仅 system/developer；features.sanitize_brand_scope）。
 	SanitizeBrandScope atomic.Value // string
 
+	// effortPolicy 网关思考档位策略（config thinking 节，见 effort_policy.go）：
+	// 面板保存配置热更新，chat 热路径用 atomic.Pointer 读取——存入的是规范化后的
+	// 不可变副本，读侧永不加锁，也无数据竞争。
+	effortPolicy atomic.Pointer[EffortPolicy]
+
 	// UserAgent 出站 User-Agent 显式覆盖（非空时全路径生效，优先于默认三段式）。
 	// 空 = 默认官方形态：chat/refresh/FetchModels 走
 	// `WorkBuddy/<ver> WorkBuddy/<ver> CLI/<cliVer>`；billing 走 `WorkBuddy/<ver>`
@@ -839,10 +1097,10 @@ type Client struct {
 	UserAgent string
 
 	// ClientVersion WorkBuddy 客户端版本段（出站 UA 的 `WorkBuddy/<ver>` + X-IDE-Version）。
-	// 空 = 内置默认（对齐官方 5.5.4 分发包）。
+	// 空 = 内置默认（对齐官方 CN 5.13.1 / GL 5.12.5 分发包）。
 	ClientVersion string
 
-	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（官方内置 CLI 2.137.1）。
+	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN 分发包内置 CLI 2.185.0，GL 为 2.181.0）。
 	CliVersion string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
@@ -862,6 +1120,15 @@ type Client struct {
 
 	ChatBaseCN    string
 	BillingBaseCN string
+	// BillingFallbackCN CN billing 域的备用主机序列，顺序即重试顺序；空 = 不做换域
+	// （测试与自建 base 的默认形态，单请求行为逐字不变）。
+	//
+	// 为什么需要：网关按 JWT 的 iss 分流，个别账号在**主域**回 401、换到同族另一个域
+	// 直接 200（上游 docs/workbuddy.md §五；本仓现场见 IsGatewayUnauthorized 注释里
+	// 「同 token /v3/config 200、/v2/* 全 401」与 #215「billing 恒 401、chat 仍可用」）。
+	// 只在 401 时用，且仅 realm=cn（global 的主机按账号 domain 决定，无实测证据，不猜）。
+	// 代价：真·死号在 billing 维护调用上多打 1-2 次（只在排程/维护路径，不在 chat 热路径）。
+	BillingFallbackCN []string
 	// WebBaseCN 官网（workbuddy.cn）域：部分「任务领奖」类接口只在此域提供
 	// （Web 成长中心用；CLI 域 copilot.tencent.com 的同名路径返回 400）。
 	WebBaseCN string
@@ -879,6 +1146,15 @@ type Client struct {
 	// creditObserver 余额查询观察者（见 CreditObserver / SetCreditObserver）。
 	// atomic：启动期挂载、运行期并发读，不参与任何出站决策。
 	creditObserver atomic.Pointer[CreditObserver]
+
+	// modelBusyUnsupported 上游 /v2/chat/busy 在该域不存在（国际版实测 404）。探到一次即置位，
+	// 本进程后续跳过探测（见 modelbusy.go）。atomic：并发调用只读+一次性写。
+	modelBusyUnsupported atomic.Bool
+
+	// ThreeDCredential 混元 3D 的 `ck_t_` 临时云凭证来源（见 three_d_credential.go）。
+	// nil = 拿不到凭证 → 3D 一律回 503，不发请求。启动期挂载；凭证内容不进日志、
+	// 不进错误串、不落盘。
+	ThreeDCredential ThreeDCredential
 }
 
 // CreditObserver 余额查询观察者：每次**真实查到**余额后回调（uid + 余额绝对值）。
@@ -891,21 +1167,40 @@ type CreditObserver func(uid string, credits int64)
 // TLS 握手超时 / 短 keepalive 探测 / 失败清池，参数见 transport.go——吸收上游
 // kongjianguan 4 连击实测经验）。
 func New() *Client {
+	d := newDialer()
 	tr := newTransport()
+	tr.DialContext = d.DialContext
+	tr.DialTLSContext = newTLSDialer(d, nil, TLSFingerprintNode)
 	c := &Client{
-		HTTP:          &http.Client{Timeout: 120 * time.Second, Transport: tr},
-		ChatHTTP:      &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		HTTP:           &http.Client{Timeout: 120 * time.Second, Transport: tr},
+		ChatHTTP:       &http.Client{Timeout: 0, Transport: tr},
+		connPools:      newCredPools(tr), // 无总时长；首字节由 ResponseHeaderTimeout 管
+		TLSFingerprint: TLSFingerprintNode,
+		dialer:         d,
 		// ChatBaseCN 取官方桌面端的 endpoint（product.json），不是备选入口
 		// copilot.tencent.com —— 后者是官方 NetworkFailover 里的备选，主入口才是
 		// www.workbuddy.cn。生产实测（同一账号）：/v3/config、billing 汇总、chat
 		// 三条路径两个域返回一致，workbuddy.cn 对海外出口也不复位握手（见
 		// cmd/server/config.go 的 cn.chat_base 注释）。
 		ChatBaseCN: "https://www.workbuddy.cn",
-		// BillingBaseCN 保持 www.codebuddy.cn：任务计分按「CLI 指纹在 codebuddy.cn、
-		// 桌面指纹在 chat 域、web 指纹在 workbuddy.cn」三类区分（README「任务计分」），
-		// 改这里会连带改掉 CLI 类任务的指纹来源。
-		BillingBaseCN: "https://www.codebuddy.cn",
-		WebBaseCN:     "https://www.workbuddy.cn",
+		// BillingBaseCN 改为 **www.workbuddy.cn**（2026-10-28，5.9.3 真机）。
+		//
+		// 客户端把 CN 侧**全部** billing / growth / activity 打到 workbuddy.cn，没有一条
+		// 打 codebuddy.cn：/v2/billing/meter/checkin-activity-status 23 条、
+		// /billing/meter/get-user-resource-{summary,free-packages,paid-packages} 12 条、
+		// /activity/growth/* 13 条、/billing/ide/trial、/billing/pay/* —— 全部 host
+		// = www.workbuddy.cn，全部 200。
+		//
+		// 旧值 codebuddy.cn 是 CodeBuddy CLI 时代的旧口径（本仓曾按「CLI 指纹在
+		// codebuddy.cn、桌面指纹在 chat 域、web 指纹在 workbuddy.cn」三分来点亮任务）。
+		// 按「以最新客户端为准」改为与客户端一致；需要退回旧口径时用
+		// config `cn.billing_base` 显式覆盖（见 cmd/server/config.go）。
+		BillingBaseCN: "https://www.workbuddy.cn",
+		// CN billing 的换域候选默认**空**：那是把用户 token 发到另一台官方主机，
+		// 不替运维决定。需要时用 config `cn.billing_fallback` 显式开，顺序即重试顺序。
+		// 只在 realm=cn 且主域「401 + session 失效」时才会走到（见 report.go billingBases）。
+		BillingFallbackCN: nil,
+		WebBaseCN:         "https://www.workbuddy.cn",
 		// GlobalEnabled 缺省 true（与 config global.enabled 缺省 true 一致；纯 CN 部署行为不变：
 		// CN 账号恒判 cn，global base 只在 realm=global 的账号上被使用）。
 		GlobalEnabled: true,
@@ -915,12 +1210,99 @@ func New() *Client {
 	return c
 }
 
+// gzipMinChatBody 出站 chat body 触发 gzip 压缩的最小字节数。
+// 真机 body（~51 KB）带 Content-Encoding: gzip；极小 body（心跳/短补全）压了反而更长，
+// 且客户端对小请求同样不压，故设阈值而非无条件压缩。
+const gzipMinChatBody = 1024
+
+// gzipBody 用标准库 gzip 压缩出站 body（BestSpeed：客户端用 zlib 默认级别，
+// 上游不校验压缩率，只解码；BestSpeed 省 CPU 且不改变可解性）。
+func gzipBody(src []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := zw.Write(src); err != nil {
+		zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // chatHTTP 返回聊天专用 client；未设置（如测试只注入 HTTP）时回落 HTTP。
 func (c *Client) chatHTTP() *http.Client {
 	if c.ChatHTTP != nil {
 		return c.ChatHTTP
 	}
 	return c.HTTP
+}
+
+// SetModelHeaderTimeouts 注入按模型的首字节超时表（键可带 realm: 前缀，启动时归一化）。
+// 只保留正值；空表 = 全部回落 HeaderTimeout。
+func (c *Client) SetModelHeaderTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelHeaderTimeout = out
+}
+
+// normalizeModelKey 把 "cn:glm-5.3-flash" / "GLM-5.3-Flash" 归一成 "glm-5.3-flash"。
+func normalizeModelKey(model string) string {
+	s := strings.ToLower(strings.TrimSpace(model))
+	for _, prefix := range []string{"cn:", "global:"} {
+		if strings.HasPrefix(s, prefix) {
+			return strings.TrimPrefix(s, prefix)
+		}
+	}
+	return s
+}
+
+// HeaderTimeoutFor 该模型的首字节上限：按模型覆盖优先，否则全局 HeaderTimeout。
+// 恒返回正值——请求路径用 AfterFunc，0 会立刻触发，必须给兜底。
+func (c *Client) HeaderTimeoutFor(model string) time.Duration {
+	if d, ok := c.ModelHeaderTimeout[normalizeModelKey(model)]; ok && d > 0 {
+		return d
+	}
+	if c.HeaderTimeout > 0 {
+		return c.HeaderTimeout
+	}
+	return 300 * time.Second
+}
+
+// SetModelIdleTimeouts 注入按模型/档位的空闲超时表（键可带 realm: 前缀）。
+// 只保留正值；空表 = 全部回落 IdleTimeout。
+func (c *Client) SetModelIdleTimeouts(m map[string]time.Duration) {
+	out := make(map[string]time.Duration, len(m))
+	for k, v := range m {
+		if v > 0 {
+			out[normalizeModelKey(k)] = v
+		}
+	}
+	c.ModelIdleTimeout = out
+}
+
+// IdleTimeoutFor 该模型/档位的流中空闲上限：model|effort > model > IdleTimeout。
+// 恒返回 c.IdleTimeout（<=0 = 关闭空闲监控，语义不变）。
+func (c *Client) IdleTimeoutFor(model, effort string) time.Duration {
+	if len(c.ModelIdleTimeout) > 0 {
+		key := normalizeModelKey(model)
+		if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
+			if d, ok := c.ModelIdleTimeout[key+"|"+e]; ok && d > 0 {
+				return d
+			}
+		}
+		if d, ok := c.ModelIdleTimeout[key]; ok && d > 0 {
+			return d
+		}
+	}
+	return c.IdleTimeout
 }
 
 // defaultGlobalBase 缺省 global base（config 未覆盖、且 auth 文件未写 domain 时的兜底）。
@@ -1008,18 +1390,20 @@ func (c *Client) chatBase(a *auth.Auth) string {
 	return c.ChatBaseCN
 }
 
-// brandScopeGlobal 报告身份类规则是否对所有消息角色生效（默认 true）。
-// 只有显式配置 features.sanitize_brand_scope=identity 时返回 false。
+// brandScopeGlobal 报告身份类规则是否对所有消息角色生效（默认 false = 只改身份消息）。
+// 只有显式配置 features.sanitize_brand_scope=all 时返回 true：那条规则原本是为 system
+// 里的身份句写的，套到 user / assistant / tool 上会静默改写用户原文（issue #318）。
 func (c *Client) brandScopeGlobal() bool {
 	s, _ := c.SanitizeBrandScope.Load().(string)
-	return s != "identity"
+	return s == "all"
 }
 
 // prepareBody 组装出站请求体（脱敏开关由 Client.SanitizeFingerprints 控制）。
 // realm 为账号 Realm()（cn/global），供 efforts 缓存分桶（跨域 effort 集合不互相污染）。
 // 返回改写后的请求体、客户端原始请求档位与本次实际生效档位
 // （requested 与 effective 的区别见 prepareBodyOpt 注释；issue #43）。
-func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) ([]byte, string, string) {
+func (c *Client) prepareBody(body []byte, realm, uid, conversationID, convReqID, traceID string) ([]byte, string, string) {
+	body = prepareKimiTools(body, realm)
 	efforts, defs := c.effortsSnapshot(realm), c.defaultEffortsSnapshot(realm)
 	maxOut := c.modelMaxOutSnapshot(realm)
 	if realmKey(realm) == "global" {
@@ -1027,11 +1411,15 @@ func (c *Client) prepareBody(body []byte, realm, uid, conversationID string) ([]
 		// deepseek-v4.1-flash ['high']）。当前探测桶为空时也按静态表降级，不全程透传
 		//（issue #84：往 WorkBuddy 上游发 low/max 非法，须降级到 high）。
 		efforts, defs = globalEffortMap(efforts, defs)
+	} else {
+		// CN 域同口径：与 /v1/models 的 EffortListing 声明同源，保证「声明什么档位
+		// 就按什么档位降级/补档」（此前 CN 只有远端桶，静态表只在列表侧生效）。
+		efforts, defs = cnEffortMap(efforts, defs)
 	}
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, uid, conversationID, true)
+	return prepareBodyOpt(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1073,6 +1461,29 @@ func realmKey(realm string) string {
 	return realm
 }
 
+// SetEffortPolicy 热更新网关思考档位策略；nil = 关闭策略（行为退回旧管线）。
+// 存入规范化副本：chat 热路径只读不加工，避免每请求重复字符串归一。
+func (c *Client) SetEffortPolicy(p *EffortPolicy) {
+	if c == nil {
+		return
+	}
+	if p == nil {
+		c.effortPolicy.Store(nil)
+		return
+	}
+	out := p.Normalized()
+	c.effortPolicy.Store(&out)
+}
+
+// EffortPolicy 返回当前策略快照（可能为 nil）；返回指针指向不可变副本，调用方
+// 不得修改。chat 热路径每请求读一次。
+func (c *Client) EffortPolicy() *EffortPolicy {
+	if c == nil {
+		return nil
+	}
+	return c.effortPolicy.Load()
+}
+
 func (c *Client) billingBase(a *auth.Auth) string {
 	if c.globalOn(a) {
 		return c.globalBillingBase(a)
@@ -1093,35 +1504,123 @@ func (c *Client) webBase(a *auth.Auth) string {
 	return "https://www.workbuddy.cn"
 }
 
+// decodeResponseBody 按 Content-Encoding 解压响应体。
+//
+// 为什么必须自己解：一旦请求显式声明 Accept-Encoding，net/http 就**关闭透明
+// 解压**（Transport 只在「自己加的 gzip」时才解）。不解这一层，doJSON 拿到
+// brotli/gzip 字节直接 json.Unmarshal → 所有 RPC 链路全废，而且 400 分支的
+// Classify 会把压缩体当文本分类，罚号逻辑跟着错。
+//
+// 支持 gzip / deflate / br —— 与真机 Accept-Encoding 声明的前三项对齐。
+// `compress`(LZW) 官方虽声明但服务端从不回，这里明确报错而不是返回乱码。
+func decodeResponseBody(resp *http.Response, raw []byte) ([]byte, error) {
+	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if enc == "" || enc == "identity" || len(raw) == 0 {
+		return raw, nil
+	}
+	// 多段编码（如 "gzip, br"）按逆序解：最后声明的先解。
+	parts := strings.Split(enc, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		e := strings.TrimSpace(parts[i])
+		var err error
+		switch e {
+		case "", "identity":
+			continue
+		case "gzip", "x-gzip":
+			raw, err = io.ReadAll(gzipReader(bytes.NewReader(raw)))
+		case "deflate":
+			// RFC 7230 的 deflate 实际可能是 zlib 包装或裸 deflate，两种都试。
+			raw, err = inflate(raw)
+		case "br":
+			raw, err = io.ReadAll(brotli.NewReader(bytes.NewReader(raw)))
+		default:
+			return nil, fmt.Errorf("不支持的内容编码 %q（响应头 Content-Encoding）", e)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("解压 %s 失败: %w", e, err)
+		}
+	}
+	return raw, nil
+}
+
+// gzipReader 用标准库建 gzip 读取器（封一层便于统一错误处理）。
+func gzipReader(r io.Reader) io.Reader {
+	zr, err := gzip.NewReader(r)
+	if err != nil {
+		return errReader{err}
+	}
+	return zr
+}
+
+// inflate 解 deflate：先按 zlib 试，失败再按裸 deflate 试。
+func inflate(raw []byte) ([]byte, error) {
+	if zr, err := zlib.NewReader(bytes.NewReader(raw)); err == nil {
+		defer zr.Close()
+		if out, err := io.ReadAll(zr); err == nil {
+			return out, nil
+		}
+	}
+	fr := flate.NewReader(bytes.NewReader(raw))
+	defer fr.Close()
+	return io.ReadAll(fr)
+}
+
+// errReader 把构造期的错误推迟到 Read 时返回。
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
 // doJSON 发请求并解信封；HTTP 非 2xx 或业务 code != 0 时返回带 body 片段的 *Error。
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
-func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
-	resp, err := c.HTTP.Do(req)
+func (c *Client) doJSON(req *http.Request, a *auth.Auth) (json.RawMessage, error) {
+	env, _, err := c.doJSONRaw(req, a)
+	return env.Data, err
+}
+
+// doJSONRaw 同 doJSON，另外把**原始响应体**一并返回。
+//
+// 为什么需要：多数接口是 {code,msg,data} 信封，doJSON 只交 data 就够了；但账号
+// 资料接口 /console/account 在实际环境里出现过两种形态（顶层平铺 uid/nickname 与
+// {code:0,data:{...}} 包装）。平铺形态没有 code 字段，信封解析后 Code=0、Data 为空，
+// 只看 data 会得到一个空对象——调用方必须能拿到原文自己判形态。
+func (c *Client) doJSONRaw(req *http.Request, a *auth.Auth) (apiEnvelope, []byte, error) {
+	var env apiEnvelope
+	resp, err := c.do(req, a, false)
 	if err != nil {
-		return nil, err
+		return env, nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read body: %w", err)
+		return env, nil, fmt.Errorf("read body: %w", err)
+	}
+	// 必须在 Classify / Unmarshal 之前解压：这两步都按文本处理 raw。
+	if raw, err = decodeResponseBody(resp, raw); err != nil {
+		return env, nil, err
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		msg := truncate(string(raw), 200)
+		// 刷新 401 的鉴别信息常只在响应头里（WWW-Authenticate）——不带上，
+		// 保活日志只剩一句 「Unauthorized」，分不清网关拦截还是凭证被吊销（hub e41aa0381）。
+		if ch := strings.TrimSpace(resp.Header.Get("WWW-Authenticate")); ch != "" {
+			msg += " (WWW-Authenticate: " + truncate(ch, 160) + ")"
+		}
+		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: msg,
+			Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 	}
-	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
+		return env, raw, fmt.Errorf("parse failed: %w (body: %s)", err, truncate(string(raw), 120))
 	}
 	if env.Code != 0 {
 		kind := Classify(resp.StatusCode, env.Msg)
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
 	}
-	return env.Data, nil
+	return env, raw, nil
 }
 
 // RefreshToken 刷新 access token；成功时更新 a 的字段（缺省值保留旧值），
@@ -1286,7 +1785,9 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 	endpoint := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	// body 恒为 `{}`：5.9.3 真机 refresh 请求体是 2 字节 `{}`（Content-Length: 2），
+	// 不是空 body。旧实现 nil reader → Content-Length: 0，与客户端不同。
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader("{}"))
 	if err != nil {
 		return &refreshResult{err: err, at: time.Now()}
 	}
@@ -1307,7 +1808,7 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 	c.RefreshHeaders(req, &hdrSnapshot)
 
 	// 网络 I/O（锁外，30s 上限）。
-	data, err := c.doJSON(req)
+	data, err := c.doJSON(req, a)
 	if err != nil {
 		return &refreshResult{err: err, at: time.Now()}
 	}
@@ -1421,10 +1922,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		ctx = context.Background()
 	}
 	prepStart := time.Now()
-	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta))
-	// body 侧会话字段（issue #51）：把本轮 ID 同时写进消息体，与出站头保持头体一致
-	// （官方桌面端头与体都带 conversationRequestId）。见 conv_fields.go。
-	prepared = injectConversationFields(prepared, meta.ConversationRequestID)
+	prepared, requested, effort := c.prepareBody(body, a.Realm(), a.UID, cacheKeySource(meta), meta.ConversationRequestID, effectiveTraceID(a.UID, meta))
 	if timing != nil {
 		// Zero means unmeasured; coarse clocks can report zero for completed work.
 		timing.Prep += max(time.Since(prepStart), time.Nanosecond)
@@ -1439,17 +1937,54 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
 	for _, path := range c.chatPaths(a) {
 		endpoint := c.chatBase(a) + path
-		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(prepared))
+		// 请求体编码：5.9.3 真机 chat body 是 **gzip 压缩**的（头 `Content-Encoding: gzip`
+		// + body 以 1f 8b 开头，Accept-Encoding 同时声明 gzip, compress, deflate, br）。
+		// 旧实现发明文 JSON，body 字节与编码头两处都与客户端不同。小 body 不压
+		// （压缩收益为负且客户端亦非一律压），阈值取 gzipMinChatBody。
+		outBody := prepared
+		gzipped := false
+		if len(outBody) >= gzipMinChatBody {
+			if z, zerr := gzipBody(outBody); zerr == nil {
+				outBody, gzipped = z, true
+			}
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
 		if err != nil {
 			return nil, 0, nil, err
 		}
 		c.ChatHeaders(req, a, clientIP, meta)
+		if gzipped {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
 		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
 		doStart := time.Now()
-		resp, err := c.chatHTTP().Do(req)
+		// 按模型的首字节上限：Transport 的 ResponseHeaderTimeout 已置 0（见 main.go），
+		// 由这里的请求级定时器裁决，才能做到「慢模型 600s、快模型 240s」而不是一刀切。
+		hdrTimeout := c.HeaderTimeoutFor(meta.Model)
+		var hdrFired atomic.Bool
+		hdrTimer := time.AfterFunc(hdrTimeout, func() {
+			hdrFired.Store(true)
+			cancel()
+		})
+		resp, err := c.do(req, a, true)
+		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
+		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
+		if !hdrTimer.Stop() && hdrFired.Load() {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			cancel()
+			if timing != nil {
+				timing.Do += max(time.Since(doStart), time.Nanosecond)
+			}
+			herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
+			log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.Nickname), herr)
+			roundTripCloseIdle(c.chatHTTP().Transport)
+			return nil, 0, nil, herr
+		}
 		if timing != nil {
 			timing.Do += max(time.Since(doStart), time.Nanosecond)
 		}
@@ -1473,24 +2008,37 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
+			// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
+			// 200 字符时连 `retry_policy:{retry:true,retry_af…` 都截在值前面（#188
+			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。512 足够把业务码、
+			// 文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
+			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
+				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 512))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
 			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
 			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
 			if kind == ErrNone {
 				return nil, resp.StatusCode, raw, nil
 			}
-			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200),
+				Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 			if d, ok := ParseRetryAfter(resp.Header); ok {
 				ue.RetryAfter = d
+			} else if kind == ErrUpstreamBusy {
+				// 6020 排队信封的等待口径在 body（data.retry_after），不在头
+				//（见 parseQueueRetryAfter 注释）。头解析拿不到时从 body 抽，
+				// 供 handler 末端 Retry-After 上报使用。
+				if d, ok := parseQueueRetryAfter(raw); ok {
+					ue.RetryAfter = d
+				}
 			}
 			return nil, resp.StatusCode, raw, ue
 		}
 		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeout, cancel), prepared, a)
+		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
 		return body, resp.StatusCode, nil, nil
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
@@ -1507,6 +2055,14 @@ type ModelInfo struct {
 	Efforts       []string // reasoning.supportedEfforts（空=未知/固定档）
 	DefaultEffort string   // reasoning.defaultEffort（新模型键）或 reasoning.effort（老模型键）；空=未返回
 
+	// ContextWindowDefault / ContextWindowSupported 上游 contextWindow 段（5.9.3 新增，
+	// 实测 CN 17 个 / global 3 个模型带）：defaultLength 是默认档，supportedLengths 是
+	// 用户可在客户端切换的上下文档位（如 gpt-6-astra [400000,1000000]、hy4-preview
+	// [300000,600000,960000]）。与 maxInputTokens 不是同一口径——maxInputTokens 是
+	// 当前生效上限，supportedLengths 是**可选项**，丢掉它客户端就没法发现 1M 档。
+	ContextWindowDefault   int64
+	ContextWindowSupported []int64
+
 	// 模型目录全字段（models-full-fields）：
 	Description string   // descriptionZh 中文描述
 	Credits     string   // credits 积分倍率原文（如 "x0.05"），仅展示不参与选号
@@ -1515,7 +2071,10 @@ type ModelInfo struct {
 	// 「订阅优先」），空=不受限。只透文案不给布尔：海外是 Pro 专属（免费号调不通），
 	// 国内只是「优先调度」（能用，排队靠后），同一个 requiredUserType 两种语义，
 	// 一刀切成「不可用」会把国内这三个模型错标成禁选（issue #235）。
-	Tier              string
+	Tier string
+	// Exclusive accessMode=exclusive：免费号确实调不通（只有这一个字段能这么判，
+	// 文案不能）。选号据此跳过「已知免费」的号，见 pool 的 exclusiveModelOf。
+	Exclusive         bool
 	Vendor            string // vendor 厂商标识
 	IsDefault         bool   // isDefault 是否默认模型
 	SupportsReasoning bool   // supportsReasoning 是否支持推理
@@ -1529,7 +2088,11 @@ type ModelInfo struct {
 	MaxAllowedSize    int64 // maxAllowedSize 最大允许上下文（与 maxInputTokens 口径并列，上游各自下发）
 	// GenerationKind 媒体生成类型（"image"/"video"），仅由旁路留存设置（见 images.go）：
 	// 这批模型被 nonChatModel 剔出对话列表，靠它单列到 /v1/models 与面板。
-	GenerationKind     string
+	GenerationKind string
+	// PaidVariantOf 付费变体指向的免费模型 id（ModelRateLimitCap.paidId → freeId，仅由
+	// 旁路留存设置，见 clientpick.go）：这批条目不在客户端菜单里（不进 auto/preset 候选链），
+	// 只在面板单列并打「付费变体」标记——免费额度撞顶后按积分继续跑靠它点名。
+	PaidVariantOf      string
 	CanDisableThinking bool   // reasoning.canDisableThinking：思考可关（off 档可用）
 	ReasoningEffort    string // reasoning.effort 推理模式（与 supportedEfforts 数组不同源）
 	ReasoningSummary   string // reasoning.summary 推理摘要模式（如 "auto"）
@@ -1568,7 +2131,13 @@ type dynModelEntry struct {
 	SupportsReason  bool     `json:"supportsReasoning"`
 	SupportsTool    bool     `json:"supportsToolCall"`
 	OnlyReasoning   bool     `json:"onlyReasoning"`
-	Reasoning       struct {
+	// ContextWindow contextWindow 段（5.9.3 新增）：defaultLength + supportedLengths。
+	// 指针形态区分「上游没给」与「给了空数组」——前者不输出，后者同样不该编造档位。
+	ContextWindow *struct {
+		DefaultLength    int64   `json:"defaultLength"`
+		SupportedLengths []int64 `json:"supportedLengths"`
+	} `json:"contextWindow"`
+	Reasoning struct {
 		Effort             string   `json:"effort"`
 		Summary            string   `json:"summary"`
 		DefaultEffort      string   `json:"defaultEffort"`
@@ -1583,6 +2152,20 @@ func (m dynModelEntry) modelInfo() ModelInfo {
 	def := m.Reasoning.DefaultEffort
 	if def == "" {
 		def = m.Reasoning.Effort
+	}
+	// contextWindow 两档都只在至少有一个正值时才暴露：全 0/空数组等于「上游没声明档位」，
+	// 这种条目输出 {"default":0,"supported":[]} 只会让下游把它当成"只有 0 token"。
+	var cwDefault int64
+	var cwSupported []int64
+	if m.ContextWindow != nil {
+		if m.ContextWindow.DefaultLength > 0 {
+			cwDefault = m.ContextWindow.DefaultLength
+		}
+		for _, n := range m.ContextWindow.SupportedLengths {
+			if n > 0 {
+				cwSupported = append(cwSupported, n)
+			}
+		}
 	}
 	return ModelInfo{
 		ID:                 m.ID,
@@ -1605,6 +2188,9 @@ func (m dynModelEntry) modelInfo() ModelInfo {
 		CanDisableThinking: m.Reasoning.CanDisableThinking,
 		ReasoningEffort:    m.Reasoning.Effort,
 		ReasoningSummary:   m.Reasoning.Summary,
+
+		ContextWindowDefault:   cwDefault,
+		ContextWindowSupported: cwSupported,
 	}
 }
 
@@ -1681,10 +2267,10 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	if v3.err != nil {
 		// /v3 失败降级：不拖累企业端点结果（降级仅企业端点 + warn）。
-		log.Printf("WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
+		degradedWarnOnce("fetch-models/v3", "WARN: [upstream] fetch models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		degradedWarnOnce("fetch-models/enterprise", "WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
 	}
 	out := mergeModelInfos(v3.infos, enterprise.infos)
 	if len(out) == 0 {
@@ -1751,7 +2337,7 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	c.CommonHeaders(req, a) // 复用共享请求头（Origin/Referer/UA/Accept/Content-Type）
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req, a, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1802,6 +2388,12 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	out := make([]ModelInfo, 0, len(cliIDs))
 	for _, id := range cliIDs {
+		// auto / auto-chat 是客户端「自动模式」开关，不是菜单项（见 clientpick.go
+		// 的 autoModeIDs）。企业端点的 agents[cli].models 里带着它们，不过滤就会让
+		// /v1/models 多出一条客户端根本不显示的 auto——CN 实测 17 项菜单变 18 条。
+		if isAutoModeID(id) {
+			continue
+		}
 		if m, ok := dynMap[id]; ok && !m.Disabled {
 			out = append(out, m.modelInfo())
 		}
@@ -1813,22 +2405,42 @@ func (c *Client) fetchEnterpriseModels(a *auth.Auth) ([]ModelInfo, error) {
 }
 
 // fetchV3Models 单路探测 /v3/config（IDE UA 完整能力版，见 codeBuddyIDEUA）。
-// v3 面取全量 models（不按 agents[cli] 过滤，与 global 探测口径一致），按同一
-// nonChatModel 规则剔除非对话条目（selected 会选模型报 code=11102）。
-// 失败返回错误（调用方降级为仅企业端点）。
+//
+// 可见性口径（2026-10-29 起）：菜单项 = 客户端 picker 口径（clientpick.go 的
+// agents[默认].models − paidId + 三个速度预设），按菜单顺序输出。此前这里是
+// 「v3 全量 models 只剔 nonChatModel」，CN 实测会把 58 条平台目录里客户端根本不显示
+// 的 30 余条（hy3-b/c/x、default-1.1/1.2、codewise-*、hunyuan-3b…）列给下游，
+// 表现为「模型列表和官方客户端对不上」。上游没下发 agents 时 pick 为 nil，
+// 回落全量（老版本/私有化不该被裁剪）。
+//
+// 无论哪条分支都照旧过 nonChatModel：补全模型、短输出模型、出图出视频模型即使
+// 出现在 agent 名单里也不能进对话列表（选了上游回 11102）。
 func (c *Client) fetchV3Models(a *auth.Auth) ([]ModelInfo, error) {
-	byID, err := c.fetchV3ConfigModelMap(a, c.v3ProbeUA(a))
+	byID, pick, err := c.fetchV3ConfigModelMap(a, c.v3ProbeUA(a))
 	if err != nil {
 		return nil, err
 	}
 	// 出图模型旁路留存（供 /v1/models 以 image_generation 标记列出），下面照旧不进对话列表。
+	// 必须在可见性过滤**前**做：媒体模型不在 agent 菜单里，过滤后就拿不到了。
 	c.stashGenerationModels("cn", sortedInfos(byID))
+	c.stashPaidVariants("cn", pick, byID)
 	out := make([]ModelInfo, 0, len(byID))
-	for _, mi := range byID {
-		if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
-			continue
+	if ids := pick.ordered(byID); ids != nil {
+		for _, id := range ids {
+			mi := byID[id]
+			if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
+				continue
+			}
+			out = append(out, mi)
 		}
-		out = append(out, mi)
+	} else {
+		// 口径缺失（上游无 agents）：照旧全量，只剔非对话条目。
+		for _, mi := range byID {
+			if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
+				continue
+			}
+			out = append(out, mi)
+		}
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("v3/config returned empty models")
@@ -1848,9 +2460,9 @@ type v3ModelPromotion struct {
 	// id+name+tags）。实测 2026-10-22：global 的 hy-image-3.5 只出现在这里、
 	// data.models 里没有——只按 models 解析会得出「国际版没有出图模型」的假
 	// 结论（实际可调：200 + usage{output_image_tokens:15000, credit:0.27}）。
-	ID   string   `json:"id"`
-	Name string   `json:"name"`
-	Tags []string `json:"tags"`
+	ID    string   `json:"id"`
+	Name  string   `json:"name"`
+	Tags  []string `json:"tags"`
 	Badge *struct {
 		Label string `json:"label"`
 	} `json:"badge"`
@@ -1943,7 +2555,11 @@ type v3ModelTier struct {
 	Enabled  bool     `json:"enabled"`
 	Priority int      `json:"priority"`
 	ModelIDs []string `json:"modelIds"`
-	Badge    *struct {
+	// AccessMode "exclusive" = 免费号根本调不通（海外 Pro Only 的机器可读口径）。
+	// CN 的「订阅优先」没有这个字段，只是排队靠后——把两者混成「不可用」会误拒
+	// 能用的请求（issue #235）。
+	AccessMode string `json:"accessMode"`
+	Badge      *struct {
 		Label string `json:"label"`
 	} `json:"badge"`
 }
@@ -1975,6 +2591,11 @@ func applyModelTiers(out map[string]ModelInfo, tiers []v3ModelTier) {
 			}
 			best[id] = t.Priority
 			mi.Tier = t.Badge.Label
+			// exclusive 与文案无关：CN 那条「订阅优先」同样带 label 但没有 accessMode，
+			// 落到这里的只有海外 Pro Only 这种真门控。
+			if strings.EqualFold(strings.TrimSpace(t.AccessMode), "exclusive") {
+				mi.Exclusive = true
+			}
 			out[id] = mi
 		}
 	}
@@ -1982,6 +2603,7 @@ func applyModelTiers(out map[string]ModelInfo, tiers []v3ModelTier) {
 	for _, id := range proOnlyFallback {
 		if mi, ok := out[id]; ok && mi.Tier == "" {
 			mi.Tier = "Pro Only"
+			mi.Exclusive = true // 实测免费号必 11158，与 accessMode=exclusive 同义
 			out[id] = mi
 		}
 	}
@@ -2093,9 +2715,13 @@ func effectiveModelRate(mi ModelInfo) string {
 // 倍率时写入空桶，使旧倍率不会继续冒充当前价。
 func (c *Client) storeModelRates(realm string, infos []ModelInfo) {
 	rates := make(map[string]string, len(infos))
+	excl := make(map[string]bool)
 	for _, mi := range infos {
 		if mi.ID == "" {
 			continue
+		}
+		if mi.Exclusive {
+			excl[mi.ID] = true
 		}
 		if rate := effectiveModelRate(mi); rate != "" {
 			rates[mi.ID] = rate
@@ -2106,7 +2732,47 @@ func (c *Client) storeModelRates(realm string, infos []ModelInfo) {
 	if c.modelRates == nil {
 		c.modelRates = make(map[string]map[string]string)
 	}
+	if c.exclusive == nil {
+		c.exclusive = make(map[string]map[string]bool)
+	}
 	c.modelRates[realmKey(realm)] = rates
+	c.exclusive[realmKey(realm)] = excl
+}
+
+// ModelExclusive 报告 (域, 模型) 是否「免费号调不通」（modelTiers accessMode=exclusive）。
+// 与 ModelRate 同口径：按 realm 分桶、目录刷新整体替换；未知一律 false（不拦）。
+func (c *Client) ModelExclusive(realm, model string) bool {
+	if c == nil || model == "" {
+		return false
+	}
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	return c.exclusive[realmKey(realm)][model]
+}
+
+// NotePaidUser 记录账号是不是付费号（billing summary 的 IsPaidUser）；只有拿到该字段
+// 时才调用，没调过 = 不知道（选号按「可用」处理，见 pool 的 exclusiveModelOf）。
+func (c *Client) NotePaidUser(uid string, paid bool) {
+	if c == nil || uid == "" {
+		return
+	}
+	c.paidMu.Lock()
+	defer c.paidMu.Unlock()
+	if c.paidByUID == nil {
+		c.paidByUID = make(map[string]bool)
+	}
+	c.paidByUID[uid] = paid
+}
+
+// PaidUser 返回记过的付费状态；第二个返回值为 false 表示没观测过（不是「免费」）。
+func (c *Client) PaidUser(uid string) (paid, known bool) {
+	if c == nil {
+		return false, false
+	}
+	c.paidMu.RLock()
+	defer c.paidMu.RUnlock()
+	paid, known = c.paidByUID[uid]
+	return paid, known
 }
 
 // storeModelMaxOut 按 realm 整体替换模型输出上限快照（maxOutputTokens）。
@@ -2126,6 +2792,28 @@ func (c *Client) storeModelMaxOut(realm string, infos []ModelInfo) {
 		c.modelMaxOut = make(map[string]map[string]int64)
 	}
 	c.modelMaxOut[realmKey(realm)] = m
+}
+
+// StoreModelMaxOutForTest 跨包测试钩子：直接写入某域的模型输出上限快照（真实路径由
+// FetchModels 刷新目录时写入）。仅测试引用。
+func (c *Client) StoreModelMaxOutForTest(realm string, maxOut map[string]int64) {
+	infos := make([]ModelInfo, 0, len(maxOut))
+	for id, n := range maxOut {
+		infos = append(infos, ModelInfo{ID: id, MaxTokens: n})
+	}
+	c.storeModelMaxOut(realm, infos)
+}
+
+// StoreModelRatesForTest 跨包测试钩子：直接写入某域的模型倍率快照（真实路径由
+// storeModelRates 在目录刷新时写入）。用于断言「用量/成本记账的倍率维度跟着实际
+// 出站模型走」这类跨包口径；仅测试引用，字符串原样保存不规范化。
+func (c *Client) StoreModelRatesForTest(realm string, rates map[string]string) {
+	c.effortsMu.Lock()
+	defer c.effortsMu.Unlock()
+	if c.modelRates == nil {
+		c.modelRates = make(map[string]map[string]string)
+	}
+	c.modelRates[realmKey(realm)] = rates
 }
 
 // modelMaxOutSnapshot 返回输出上限快照副本；nil 表示未知（不补默认，行为同旧路径）。
@@ -2151,6 +2839,25 @@ func (c *Client) ModelRate(realm, model string) string {
 	c.effortsMu.RLock()
 	defer c.effortsMu.RUnlock()
 	return c.modelRates[realmKey(realm)][model]
+}
+
+// ModelRatesSnapshot 返回指定域模型倍率快照副本；空表示未知/尚未刷新过目录。
+// 供只读聚合端点一次取整张倍率表（ModelRate 是单模型查询，逐个取要反复拿锁）。
+func (c *Client) ModelRatesSnapshot(realm string) map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.effortsMu.RLock()
+	defer c.effortsMu.RUnlock()
+	bucket := c.modelRates[realmKey(realm)]
+	if len(bucket) == 0 {
+		return nil
+	}
+	cp := make(map[string]string, len(bucket))
+	for k, v := range bucket {
+		cp[k] = v
+	}
+	return cp
 }
 
 // GlobalEffortSnapshot 导出 global 域 effort 能力缓存（探测下发 ∪ 静态兜底合并后的桶），
@@ -2180,12 +2887,19 @@ func v3ConfigDomain(a *auth.Auth, chatBase string) string {
 // 该端点对 UA 敏感：必须带 CodeBuddy/CodeBuddyIDE 版本，否则 400 code=12403。
 // ua 为该次请求的 User-Agent；空串等价 codeBuddyIDEUA。该端点对 UA 敏感且**不同 UA 下发
 // 不同模型集合**（见 codeBuddyCLIUA 注释），global 探测据此并发两路取并集。
-func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]ModelInfo, error) {
+//
+// 第二个返回值是**同一次响应**里的客户端可见性口径（data.agents + ModelRateLimitCap，
+// 见 clientpick.go）：能力表是全量目录，可见性才是「官方客户端菜单会显示什么」。
+// 两者必须同源——分两次请求取会撞上目录滚动更新，白名单与能力表对不上。
+// 上游没下发 agents（企业端点/私有化/老版本）时 pick 为 nil，调用方照旧全量列出。
+func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]ModelInfo, *clientPick, error) {
 	req, err := http.NewRequest(http.MethodGet, c.chatBase(a)+"/v3/config", nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain, */*")
+	// X-Requested-With：2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包均实测 /v3/config 带
+	// `X-Requested-With: XMLHttpRequest`。
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	// AccessToken 加锁快照（同 fetchEnterpriseModels）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
@@ -2194,23 +2908,28 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	}
 	req.Header.Set("X-Domain", v3ConfigDomain(a, c.chatBase(a)))
 	req.Header.Set("X-Product", "SaaS")
+	// X-Request-ID：5.9.3 真机 /v3/config 必带（9 条全有，纯随机 32 hex）。
+	req.Header.Set("X-Request-ID", session.NewTraceID())
+	// X-CodeBuddy-Request：客户端 /v3/config **不发**，故不注入（旧实现发了）。
 	if ua == "" {
 		ua = c.v3ProbeUA(a)
 	}
 	req.Header.Set("User-Agent", ua)
-	c.injectCodeBuddyRequest(req)
-	resp, err := c.HTTP.Do(req)
+	// X-Client-*：真机 /v3/config 3/3 条都带（含 CLI 两段式 UA 那条），
+	// 证明注入挂在共享 HTTP 层而非某个 RPC 模块上。按 realm 隔离注入。
+	c.injectClientIdentityHeaders(req, a)
+	resp, err := c.do(req, a, false)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
 		// 读失败 → 传输层错误：半截 body 不进解析（不罚号）。
-		return nil, fmt.Errorf("read body: %w", err)
+		return nil, nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
+		return nil, nil, fmt.Errorf("v3/config status %d: %s", resp.StatusCode, truncate(string(raw), 120))
 	}
 	var env struct {
 		Code int `json:"code"`
@@ -2226,7 +2945,15 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 						TargetModelID string `json:"targetModelId"`
 					} `json:"banners"`
 				} `json:"ModelTrialBanner"`
+				// ModelRateLimitCap 免费额度撞顶后的付费变体表（freeId → paidId）：
+				// 客户端把 paidId 并进 freeId 那一行，不单独列菜单项（见 clientpick.go）。
+				ModelRateLimitCap struct {
+					Lines []v3RateLimitLine `json:"lines"`
+				} `json:"ModelRateLimitCap"`
 			} `json:"productFeaturesConfig"`
+			// Agents 客户端菜单的数据源：默认 agent 的 models 即「官方客户端会显示的
+			// 模型」。data.models 是平台全量目录，比它多得多（见 clientpick.go 实测数）。
+			Agents          []v3ConfigAgent    `json:"agents"`
 			ModelPromotions []v3ModelPromotion `json:"modelPromotions"`
 			// ModelTiers 付费层级表（issue #235）：海外「Pro Only」= 专业版专属
 			// （免费号选了就报错），国内「订阅优先」= 仅排队优先。清单与文案都在这，
@@ -2235,11 +2962,12 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("v3/config parse: %w", err)
+		return nil, nil, fmt.Errorf("v3/config parse: %w", err)
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("v3/config code=%d", env.Code)
+		return nil, nil, fmt.Errorf("v3/config code=%d", env.Code)
 	}
+	pick := newClientPick(env.Data.Agents, env.Data.ProductFeaturesConfig.ModelRateLimitCap.Lines)
 	out := make(map[string]ModelInfo, len(env.Data.Models))
 	for _, m := range env.Data.Models {
 		if strings.TrimSpace(m.ID) == "" {
@@ -2299,9 +3027,9 @@ func (c *Client) fetchV3ConfigModelMap(a *auth.Auth, ua string) (map[string]Mode
 	applyModelTiers(out, env.Data.ModelTiers)
 
 	if len(out) == 0 {
-		return nil, fmt.Errorf("v3/config returned empty models")
+		return nil, nil, fmt.Errorf("v3/config returned empty models")
 	}
-	return out, nil
+	return out, pick, nil
 }
 
 // UserResource 查询账号积分余额与总额度（所有套餐聚合）。remain 负值钳 0；
@@ -2377,6 +3105,7 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 					PackageCode    string `json:"PackageCode"`
 					SubProductCode string `json:"SubProductCode"`
 					SubProductName string `json:"SubProductName"`
+					CapacityUnit   string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2388,6 +3117,9 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
+		if !isCreditUnit(p.CapacityUnit) {
+			continue
+		}
 		cp := CreditPackage{
 			Name:           p.PackageName,
 			PackageCode:    p.PackageCode,
@@ -2456,13 +3188,26 @@ func parsePackageEndTime(raw string) (time.Time, bool) {
 // deduction=2034-12-24，余额 500 分）。回退 ExpiredTime（仅在包失效后才回填）
 // → CycleEndTime。都缺 → 无到期（保守：不参与「先烧快到期的」排序）。
 func packageEndAt(deductionMS int64, expired, cycleEnd string) (time.Time, bool) {
+	t, _, ok := packageEndAtEx(deductionMS, expired, cycleEnd)
+	return t, ok
+}
+
+// packageEndAtEx 同 packageEndAt，另外回报「是否只能靠 CycleEndTime 推算」。
+//
+// fromCycle=true 表示前两个权威字段都没有，日期是按计量周期末日推的。上游 Bonus
+// Pack 的实测形态里 DeductionEndTime 与 CycleEndTime **完全相同**（2026-11-10 线上
+// 逐行核对，差 0 秒），所以正常情况不会走到这一步；但 CN 侧与历史包可能缺
+// DeductionEndTime，那时日期只是推算——调用方据此打 WARN 并在面板标注，别让运维
+// 把「推算值」当成真实扣费截止。
+func packageEndAtEx(deductionMS int64, expired, cycleEnd string) (time.Time, bool, bool) {
 	if deductionMS > 0 {
-		return time.UnixMilli(deductionMS).In(softRateResetLoc), true
+		return time.UnixMilli(deductionMS).In(softRateResetLoc), false, true
 	}
 	if t, ok := parsePackageEndTime(expired); ok {
-		return t, true
+		return t, false, true
 	}
-	return parsePackageEndTime(cycleEnd)
+	t, ok := parsePackageEndTime(cycleEnd)
+	return t, ok, ok
 }
 
 // ExpiryBucket 单个自然日到期的积分合计（按真实失效时刻 DeductionEndTime 聚合）。
@@ -2474,6 +3219,10 @@ type ExpiryBucket struct {
 	Date     string    `json:"date"`
 	ExpireAt time.Time `json:"expires_at,omitempty"`
 	Remain   int64     `json:"remain"`
+	// Estimated 该日额度里至少有一批的到期日是**按计量周期（CycleEndTime）推算**的，
+	// 不是上游给出的真实扣费截止（缺 DeductionEndTime / ExpiredTime 时的回退）。
+	// 面板据此标注「按计量周期推算」，避免运维把推算值当权威日期（issue #200）。
+	Estimated bool `json:"estimated,omitempty"`
 }
 
 // UserResourceDetailed 在 UserResource 基础上额外返回「快过期」积分子集：
@@ -2672,6 +3421,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
 					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
 					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
+					CapacityUnit        string `json:"CapacityUnit"`
 				} `json:"Accounts"`
 			} `json:"Data"`
 		} `json:"Response"`
@@ -2681,6 +3431,9 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 	}
 	byDate := make(map[string]*ExpiryBucket)
 	for _, acct := range resp.Response.Data.Accounts {
+		if !isCreditUnit(acct.CapacityUnit) {
+			continue
+		}
 		r, _, size := packageRemainUsed(respAccount{
 			CapacityRemain:      acct.CapacityRemain,
 			CapacityUsed:        acct.CapacityUsed,
@@ -2773,6 +3526,12 @@ func (c *Client) notifyCredits(a *auth.Auth, credits int64, err error) {
 }
 
 // respAccount 供 packageRemainUsed 解析的套餐字段（CreditPackages 的逐包结构同构）。
+// isCreditUnit 计量单位是否为积分；资源点包（"point"）同列在 Accounts 里，但是另一套余额。
+func isCreditUnit(unit string) bool {
+	u := strings.ToLower(strings.TrimSpace(unit))
+	return u == "" || u == "credits" || u == "credit"
+}
+
 type respAccount struct {
 	CapacityRemain      int64
 	CapacityUsed        int64
@@ -2816,11 +3575,11 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 // DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
 // 偶发上游 5xx（code 10000）做有界重试（见 retryBillingTransient）——单次抖动不再
 // 让该账号整天漏签；「已签到」等业务错误不重试。
+// 需要区分「本次真签到 / 今天早就签过」的调用方用 CheckinReceipt，本函数只保留
+// error 语义给不关心回执的老调用方（调度器 / CLI）。
 func (c *Client) DailyCheckin(a *auth.Auth) error {
-	return c.retryBillingTransient(func() error {
-		_, err := c.billingMeterJSON(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{})
-		return err
-	})
+	_, err := c.CheckinReceipt(a)
+	return err
 }
 
 // IsAlreadyCheckin 报告 err 是否表示"今天已签到"（上游幂等拒绝重复签到）。
@@ -2831,12 +3590,7 @@ func IsAlreadyCheckin(err error) bool {
 	if !errors.As(err, &ue) {
 		return false
 	}
-	for _, m := range alreadyCheckinMarkers {
-		if strings.Contains(ue.Msg, m) || strings.Contains(strings.ToLower(ue.Msg), strings.ToLower(m)) {
-			return true
-		}
-	}
-	return false
+	return isAlreadyCheckinMsg(ue.Msg)
 }
 
 func truncate(s string, n int) string {

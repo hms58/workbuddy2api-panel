@@ -16,6 +16,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/jsonscan"
 )
 
 // ResolveConversationID 从请求体提取会话头族的 conversationId（snake/camel 双形态，
@@ -27,6 +29,31 @@ func ResolveConversationID(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
+	// 只读 4 个键：单遍零分配扫描，不做整树解析。线上这一步此前要为 100~500KB
+	// 的 body 建整棵 map（占 chat 请求 CPU 的 ~9%），而它只关心这几个字符串。
+	// 扫描器走不通时回落整树解析，行为与旧实现逐字一致。
+	res := jsonscan.Lookup(body, jsonscan.Query{
+		Top:        []string{"conversation_id", "conversationId"},
+		Nested:     "metadata",
+		NestedKeys: []string{"conversation_id", "conversationId"},
+	})
+	if !res.Ok {
+		return resolveConversationIDFull(body)
+	}
+	if v := res.GetNested("conversation_id"); v != "" {
+		return v
+	}
+	if v := res.GetNested("conversationId"); v != "" {
+		return v
+	}
+	if v := res.Get("conversation_id"); v != "" {
+		return v
+	}
+	return res.Get("conversationId")
+}
+
+// resolveConversationIDFull 整树解析版（扫描器走不通时的回落路径，语义与旧实现一致）。
+func resolveConversationIDFull(body []byte) string {
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return ""
@@ -79,6 +106,34 @@ func NewConversationID() string {
 	u[6] = (u[6] & 0x0f) | 0x40 // version 4
 	u[8] = (u[8] & 0x3f) | 0x80 // RFC 4122 variant
 	return fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
+// NewTimeOrderedID 生成客户端同形态的**时间有序 UUID**（UUIDv7，36 字符带横线）。
+//
+// 依据：5.9.3 真机 X-Conversation-ID / acp-connection-id 形如
+// `01a1815d-dacf-75f1-8919-7f596025b9b3` —— 前 48 bit 解出 1793171774159 ms，恰是该次
+// 操作的时刻，第 13 位恒为 `7`，正是 UUIDv7（48 bit unix_ms + ver 7 + rand）。旧实现给
+// 这两处发 32 hex 无横线串或 v4 UUID，位布局与客户端不同（v4 无时间位，跨请求不可排序）。
+//
+// 布局：48 bit 时间戳 | 4 bit 版本(7) | 12 bit rand_a | 2 bit variant(10) | 62 bit rand_b。
+func NewTimeOrderedID() string {
+	var b [16]byte
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	if _, err := cryptorand.Read(b[6:]); err != nil {
+		// 熵源故障兜底：仍拼出合法 36 字符 v7 形态（后 10 字节取时间派生，不 panic）。
+		for i := 6; i < 16; i++ {
+			b[i] = byte(ms >> uint((i%6)*8))
+		}
+	}
+	b[6] = (b[6] & 0x0f) | 0x70 // version 7
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // NewTraceID 生成链路 trace ID：32 hex，**纯随机、不带时间位**。

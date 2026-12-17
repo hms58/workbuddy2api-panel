@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -99,6 +100,31 @@ func doFallbackChat(h *Handler, model string) *httptest.ResponseRecorder {
 	return rec
 }
 
+func TestModelFallbackRespectsModelPolicy(t *testing.T) {
+	for _, hidden := range []bool{false, true} {
+		t.Run(fmt.Sprint("hidden=", hidden), func(t *testing.T) {
+			up := &modelAwareUpstream{reply: []struct {
+				status int
+				body   string
+			}{
+				{429, rateLimit6004Body}, {200, okChatSSE},
+			}}
+			h := newFallbackHandler(map[string]string{"model-a": "model-b"}, up.client())
+			if hidden {
+				h.cfg.ModelsHidden = []string{"model-b"}
+			} else {
+				h.cfg.ModelsAllowed = []string{"model-a"}
+			}
+			doFallbackChat(h, "model-a")
+			for _, model := range up.seen() {
+				if model == "model-b" {
+					t.Fatal("fallback bypassed model policy")
+				}
+			}
+		})
+	}
+}
+
 // TestModelFallbackOn6004 核心行为：v4.1 被 6004 → 同账号改用 v4 → 成功。
 // 断言上游**依次**收到 [v4.1, v4]：证明真的换模型了，不是重试原模型。
 func TestModelFallbackOn6004(t *testing.T) {
@@ -127,6 +153,42 @@ func TestModelFallbackOn6004(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("第 %d 次上游模型 = %q, want %q（全序列 %v）", i, got[i], want[i], got)
 		}
+	}
+}
+
+// TestModelFallbackLogsModelEff 降级后 model_eff 必须真的落到 stdout 流水行，
+// 且两端都按线协议原值（不补自造的域前缀）。
+//
+// 为什么需要：model_eff 是 #190 加的「实际使用模型」，前端请求记录与可用性标注都靠它；
+// 它只在两处 applyFallback 成功分支里赋值，没有端到端用例的话，改回不赋值也全绿。
+// 这里跑真降级路径（6004 → 等价模型），断言那一行是
+// `deepseek-v4.1-flash->deepseek-v4-flash`：
+//   - 左边是请求模型（裸名），右边必须是同口径的裸名；
+//   - 曾经实现成给降级目标补 realm 前缀，于是出现 `bare->cn:bare` 这种两端对不上、
+//     面板按 id 比对也命中不了的写法。
+func TestModelFallbackLogsModelEff(t *testing.T) {
+	up := &modelAwareUpstream{}
+	up.reply = append(up.reply, struct {
+		status int
+		body   string
+	}{429, rateLimit6004Body})
+	up.reply = append(up.reply, struct {
+		status int
+		body   string
+	}{200, okChatSSE})
+
+	h := newFallbackHandler(map[string]string{"deepseek-v4.1-flash": "deepseek-v4-flash"}, up.client())
+	withChatLog(t)
+	var rec *httptest.ResponseRecorder
+	out := captureStdout(t, func() { rec = doFallbackChat(h, "deepseek-v4.1-flash") })
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200（降级后应成功），body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(out, "deepseek-v4.1-flash->deepseek-v4-flash") {
+		t.Fatalf("流水行没有按 requested->effective 显示降级，实际输出：\n%s", out)
+	}
+	if strings.Contains(out, "->cn:") || strings.Contains(out, "->global:") {
+		t.Fatalf("model_eff 不该自造域前缀（两端口径必须一致），实际输出：\n%s", out)
 	}
 }
 
@@ -250,14 +312,94 @@ func TestModelFallbackWhenNoAccountForModel(t *testing.T) {
 
 	h := newFallbackHandler(map[string]string{"deepseek-v4.1-flash": "deepseek-v4-flash"}, up.client())
 	// 预先把 v4.1 标记为全池模型级冷却（模拟"上一次请求已撞过 6004"的稳态）。
-	h.cfg.Pool.BlockModelBackoff("u1", "deepseek-v4.1-flash", "6004 test")
-	h.cfg.Pool.CooldownModelBusy("u1", "deepseek-v4.1-flash", "6004 test")
+	h.applyErrorPolicy("u1", upstream.ErrSoftRate, rateLimit6004Body, "deepseek-v4.1-flash", nil)
 
-	rec := doFallbackChat(h, "deepseek-v4.1-flash")
+	withChatLog(t)
+	var rec *httptest.ResponseRecorder
+	out := captureStdout(t, func() { rec = doFallbackChat(h, "deepseek-v4.1-flash") })
 	if rec.Code != 200 {
 		t.Fatalf("全池该模型冷却时应降级成功，实际 status=%d body=%s", rec.Code, rec.Body)
 	}
 	if got := up.seen(); len(got) != 1 || got[0] != "deepseek-v4-flash" {
 		t.Fatalf("应直接改用等价模型，实际上游收到 %v", got)
+	}
+	// 这条降级分支（选号前就把 curModel 换掉）同样要记 model_eff：它是最常见的
+	// 稳态降级路径（模型已经全池冷却，后续请求直接走等价模型），漏记的话请求记录
+	// 里看不到降级发生过。
+	if !strings.Contains(out, "deepseek-v4.1-flash->deepseek-v4-flash") {
+		t.Fatalf("选号前降级也要在流水行标出 requested->effective，实际输出：\n%s", out)
+	}
+}
+
+// TestModelFallbackRealmPrefixedKey 带域前缀的键（"global:x"/"cn:x"）必须按域生效。
+//
+// 实案（2026-10-25）：config.json 配 {"global:deepseek-v4.1-flash": "deepseek-v4.1-flash-sg"}，
+// 但 model_fallback 从配置到查找端原样透传（没有 models.aliases 那样的归一化），
+// 旧查找只查裸名 m["deepseek-v4.1-flash"] → 前缀键整表失效，global 域 6004 后
+// 完全没有降级，请求直接 429。Config.ModelFallback 的注释与面板都承诺「裸名或
+// 带域前缀均可」，所以这是实现与契约不一致，不是用法问题。
+func TestModelFallbackRealmPrefixedKey(t *testing.T) {
+	up := &modelAwareUpstream{reply: []struct {
+		status int
+		body   string
+	}{
+		{429, rateLimit6004Body}, // 原模型 6004
+		{200, okChatSSE},         // 降级目标成功
+	}}
+	// 前缀键只在对应域生效：用 global 账号 + global 键，避免「裸名两域通用」混淆结论。
+	p := testPoolWith(&auth.Auth{UID: "g1", Domain: "www.workbuddy.ai", AccessToken: "at-g1", ExpiresAt: 9999999999})
+	h := NewHandler(Config{
+		Pool:      p,
+		Upstream:  up.client(),
+		MaxRotate: 3,
+		ModelFallback: func() map[string]string {
+			return map[string]string{"global:deepseek-v4.1-flash": "deepseek-v4.1-flash-sg"}
+		},
+	})
+	rec := doFallbackChat(h, "global:deepseek-v4.1-flash")
+
+	if rec.Code != 200 {
+		t.Fatalf("status = %d, want 200（前缀键降级后应成功），body=%s", rec.Code, rec.Body)
+	}
+	if got := up.seen(); len(got) != 2 || got[0] != "deepseek-v4.1-flash" || got[1] != "deepseek-v4.1-flash-sg" {
+		t.Fatalf("前缀键应触发 global 域降级，上游收到 %v", got)
+	}
+}
+
+func TestDeepSeekFallbackWaitsForAllAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		secondLimited bool
+		want          []string
+	}{
+		{"other account still available", false, []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash"}},
+		{"all accounts quota limited", true, []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := &modelAwareUpstream{}
+			add := func(status int, body string) {
+				up.reply = append(up.reply, struct {
+					status int
+					body   string
+				}{status, body})
+			}
+			add(429, rateLimit6004Body)
+			if tc.secondLimited {
+				add(429, rateLimit6004Body)
+			}
+			add(200, okChatSSE)
+			h := NewHandler(Config{
+				Pool: testPoolWith(
+					&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999},
+					&auth.Auth{UID: "u2", AccessToken: "at-u2", ExpiresAt: 9999999999},
+				),
+				Upstream: up.client(), MaxRotate: 2,
+				ModelFallback: func() map[string]string { return map[string]string{"deepseek-v4.1-flash": "deepseek-v4-flash"} },
+			})
+			rec := doFallbackChat(h, "deepseek-v4.1-flash")
+			if got := up.seen(); rec.Code != 200 || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("status=%d model sequence=%v, want 200 and %v", rec.Code, got, tc.want)
+			}
+		})
 	}
 }

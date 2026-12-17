@@ -155,6 +155,8 @@ func TestRequestMetricsCapturesClientInfo(t *testing.T) {
 	})
 	req := httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`))
+	// 反代与网关同机（Caddy 127.0.0.1）时才采信 XFF，见 requestClientIP。
+	req.RemoteAddr = "127.0.0.1:5000"
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
 	req.Header.Set("User-Agent", "python-requests/2.31.0")
 	rec := httptest.NewRecorder()
@@ -196,6 +198,7 @@ func TestRequestMetricsCoversAllProtocolEntries(t *testing.T) {
 				RecordClientInfo: true,
 			})
 			req := httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body))
+			req.RemoteAddr = "127.0.0.1:5000" // 同机反代
 			req.Header.Set("X-Forwarded-For", "203.0.113.7, 10.0.0.1")
 			req.Header.Set("User-Agent", "codex_cli_rs/0.44.0")
 			rec := httptest.NewRecorder()
@@ -242,15 +245,24 @@ func TestRequestMetricsClientInfoDisabled(t *testing.T) {
 	}
 }
 
-// 无代理头时回落到 TCP 对端地址——直连部署下这是唯一来源线索。
+// 无代理头时回落到 TCP 对端地址——直连部署下这是唯一来源线索；代理头只在
+// 对端是回环/私网（反代同机或同私网）时才采信，公网对端填什么都不认（issue #244：
+// 否则黑名单能被一行 header 绕过，也能反过来栽赃任意 IP）。
 func TestClientIPForLogFallsBackToRemoteAddr(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	req.RemoteAddr = "198.51.100.9:54321"
 	if got := clientIPForLog(req); got != "198.51.100.9" {
 		t.Errorf("got %q want 198.51.100.9", got)
 	}
-	// 代理头优先（X-Real-IP 兜底 XFF）。
+	// 公网对端：代理头一律无视。
 	req.Header.Set("X-Real-IP", "192.0.2.5")
+	req.Header.Set("X-Forwarded-For", "192.0.2.9, 10.1.1.1")
+	if got := clientIPForLog(req); got != "198.51.100.9" {
+		t.Errorf("公网对端的代理头不该被采信，got %q", got)
+	}
+	// 回环对端（反代同机）：代理头优先，X-Real-IP 兜底 XFF。
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Del("X-Forwarded-For")
 	if got := clientIPForLog(req); got != "192.0.2.5" {
 		t.Errorf("X-Real-IP got %q want 192.0.2.5", got)
 	}
@@ -546,7 +558,7 @@ func TestLogChatRowShowsThinkingTokens(t *testing.T) {
 	out := captureStdout(t, func() {
 		logChatRowFull(1200*time.Millisecond, 8*time.Second, "deepseek-v4.1-flash", "stream",
 			"u123456789", "示例号", http.StatusOK, 1450, 1255, 0, 0, false,
-			"req-x", reqlog.OutcomeSuccess, 1, 0.02, true, "", "", 15*time.Millisecond, 1400*time.Millisecond, "high", "max")
+			"req-x", reqlog.OutcomeSuccess, 1, 0.02, true, "", "", 15*time.Millisecond, 1400*time.Millisecond, "high", "max", "")
 	})
 	if !strings.Contains(out, "tok=1450 think=1255") {
 		t.Errorf("row should show thinking tokens: %s", out)
@@ -564,7 +576,7 @@ func TestLogChatRowShowsThinkingTokens(t *testing.T) {
 	outSame := captureStdout(t, func() {
 		logChatRowFull(1200*time.Millisecond, 8*time.Second, "deepseek-v4.1-flash", "stream",
 			"u123456789", "示例号", http.StatusOK, 1450, 1255, 0, 0, false,
-			"req-y", reqlog.OutcomeSuccess, 1, 0.02, true, "", "", 15*time.Millisecond, 1400*time.Millisecond, "high", "high")
+			"req-y", reqlog.OutcomeSuccess, 1, 0.02, true, "", "", 15*time.Millisecond, 1400*time.Millisecond, "high", "high", "")
 	})
 	if !strings.Contains(outSame, "effort=high") || strings.Contains(outSame, "effort=high->") {
 		t.Errorf("same-tier row should show plain effort=high: %s", outSame)
@@ -573,8 +585,18 @@ func TestLogChatRowShowsThinkingTokens(t *testing.T) {
 		logChatRow(1200*time.Millisecond, 8*time.Second, "deepseek-v4.1-flash", "stream",
 			"u123456789", "示例号", http.StatusOK, 1450, 0, 0, false)
 	})
-	if strings.Contains(out2, "effort=") {
-		t.Errorf("未携带档位的请求行不应出现 effort=: %s", out2)
+	// 没带档位的行也要给出 effort=-：读者才能区分「网关没补档」和「行里没这一列」。
+	if !strings.Contains(out2, "effort=-") {
+		t.Errorf("无档位请求行应显示 effort=-: %s", out2)
+	}
+	// 客户端关思考（off）：生效档位被清空，行里显示客户端原值而不是完全省略。
+	outOff := captureStdout(t, func() {
+		logChatRowFull(1200*time.Millisecond, 8*time.Second, "deepseek-v4.1-flash", "stream",
+			"u123456789", "示例号", http.StatusOK, 1450, -1, 0, 0, false,
+			"req-z", reqlog.OutcomeSuccess, 1, 0.02, true, "", "", 15*time.Millisecond, 1400*time.Millisecond, "", "off", "")
+	})
+	if !strings.Contains(outOff, "effort=off") {
+		t.Errorf("关思考请求行应显示 effort=off: %s", outOff)
 	}
 	if strings.Contains(out2, "think=") {
 		t.Errorf("think= 不该出现在没有该观测的行里: %s", out2)
@@ -604,5 +626,41 @@ func TestChatStatsReaderThinkingTokens(t *testing.T) {
 	feedStatsLines(s3, `data: {"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`)
 	if n, ok := s3.Thinking(); ok || n != 0 {
 		t.Fatalf("thinking=%d ok=%v want 0/false（无该观测）", n, ok)
+	}
+}
+
+// TestChatLogRowCarriesRequestID chat 表格行必须带 rid= 段。
+//
+// chatStat.requestID 此前只有 images 路径赋值，chat 行因此永远缺
+// `rid=... | out=... | try=... | credit=...` 这一整段：上游末帧 usage.credit
+// （本次**真实扣费**）在流水里看不到，排查「这单到底花没花钱」只能翻归档对 rid。
+// 归档事件与流水行共用同一个 trace.id，两处必须能对上。
+func TestChatLogRowCarriesRequestID(t *testing.T) {
+	withChatLog(t)
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	reqLog := reqlog.New(reqlog.Config{})
+	h := NewHandler(Config{
+		Pool:       testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999}),
+		Upstream:   up,
+		RequestLog: reqLog,
+	})
+	var rec *httptest.ResponseRecorder
+	out := captureStdout(t, func() {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+			strings.NewReader(`{"model":"glm-5.2","stream":true,"messages":[]}`)))
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	rid := rec.Header().Get("X-Request-Id")
+	if !strings.HasPrefix(rid, "req-") {
+		t.Fatalf("X-Request-Id=%q", rid)
+	}
+	if !strings.Contains(out, "rid="+rid) {
+		t.Fatalf("流水行必须带 rid=%s（否则 credit/out/try 整段丢失），实际输出:\n%s", rid, out)
+	}
+	if !strings.Contains(out, "credit=") {
+		t.Fatalf("流水行必须带 credit= 段，实际输出:\n%s", out)
 	}
 }

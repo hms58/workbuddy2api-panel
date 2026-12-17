@@ -26,9 +26,13 @@ type makeupCell struct {
 type makeupStub struct {
 	today      string // heatmap 的 today.date，缺省 2026-10-11
 	cells      []makeupCell
-	balance    int  // makeup_cards.balance
-	useErr     bool // use 返回业务错误（上游拒绝）
-	heatmapErr bool // heatmap 500
+	balance    int      // makeup_cards.balance
+	launch     string   // 连登的 launch_date，缺省 2026-06-17（官方活动起始日）
+	madeUp     []string // streak.makeup_dates：已补登日期
+	useErr     bool     // use 返回业务错误（上游拒绝）
+	heatmapErr bool     // heatmap 500
+
+	launchMissing bool // streak 响应里不带 launch_date（契约缺失）
 
 	heatmapHits atomic.Int32
 	streakHits  atomic.Int32
@@ -71,7 +75,20 @@ func (s *makeupStub) handler() http.Handler {
 			w.Write([]byte(b.String()))
 		case "/activity/growth/streak":
 			s.streakHits.Add(1)
-			fmt.Fprintf(w, `{"code":0,"data":{"makeup_cards":{"balance":%d,"max":4}}}`, s.balance)
+			launch := s.launch
+			if launch == "" {
+				launch = "2026-06-17"
+			}
+			madeUp, _ := json.Marshal(s.madeUp)
+			if len(madeUp) == 0 || string(madeUp) == "null" {
+				madeUp = []byte("[]")
+			}
+			launchField := fmt.Sprintf(`"launch_date":"%s",`, launch)
+			if s.launchMissing {
+				launchField = ""
+			}
+			fmt.Fprintf(w, `{"code":0,"data":{%s"makeup_cards":{"balance":%d,"max":4},`+
+				`"streak":{"days":3,"makeup_dates":%s}}}`, launchField, s.balance, madeUp)
 		case "/activity/growth/makeup-cards/use":
 			var body struct {
 				Target string `json:"target_date"`
@@ -153,7 +170,7 @@ func TestMakeupMissedNoBrokenNoWrite(t *testing.T) {
 	}
 }
 
-// TestMakeupMissedNoCardNoWrite 有漏签但无补签卡：不发写请求。
+// TestMakeupMissedNoCardNoWrite 有漏签但无补签卡：不发写请求，也不打 heatmap（先看卡）。
 func TestMakeupMissedNoCardNoWrite(t *testing.T) {
 	stub := &makeupStub{cells: makeupCells(), balance: 0}
 	s, a := makeupScheduler(t, stub)
@@ -162,6 +179,9 @@ func TestMakeupMissedNoCardNoWrite(t *testing.T) {
 
 	if got := stub.usedDates(); len(got) != 0 {
 		t.Errorf("补签提交=%v want 空（无卡）", got)
+	}
+	if n := stub.heatmapHits.Load(); n != 0 {
+		t.Errorf("heatmap 请求=%d want 0（无卡不查日历）", n)
 	}
 }
 
@@ -203,5 +223,89 @@ func TestMakeupMissedRepeatedRunStopsAfterCardsUsed(t *testing.T) {
 	got := stub.usedDates()
 	if len(got) != 1 || got[0] != "2026-10-07" {
 		t.Errorf("两轮补签提交=%v want [2026-10-07]（第二轮无卡不发写）", got)
+	}
+}
+
+// TestMakeupCardsPerRoundCapsWrites 每轮上限（schedule.makeup_cards_per_round）：
+// 设 1 时一轮只补最近一天，剩下的漏签留给下一轮；0 = 不限（旧行为补到卡用光）。
+//
+// 为什么要有这个闸：补签是**会改账号历史**的写操作。对照实现
+// （workbuddy-scheduled-tasks）的策略是「每轮最多 1 张，无卡/无断点/数据异常一律跳过」，
+// 宁可分几天补齐也不一次把当月漏签全刷过去。
+func TestMakeupCardsPerRoundCapsWrites(t *testing.T) {
+	stub := &makeupStub{cells: makeupCells(), balance: 3}
+	s, a := makeupScheduler(t, stub)
+
+	s.SetMakeupCardsPerRound(1)
+	s.makeupMissed(a)
+	got := stub.usedDates()
+	if len(got) != 1 || got[0] != "2026-10-07" {
+		t.Fatalf("上限 1 时补签提交=%v want [2026-10-07]", got)
+	}
+
+	// 下一轮（卡还在、上游已把 10-07 标记为有分）继续补下一个最近的漏签：
+	// 上限是「每轮」而不是「一次性」。
+	for i := range stub.cells {
+		if stub.cells[i].date == "2026-10-07" {
+			stub.cells[i].score = 2
+		}
+	}
+	s.makeupMissed(a)
+	if got = stub.usedDates(); len(got) != 2 || got[1] != "2026-10-06" {
+		t.Errorf("第二轮补签提交=%v want 追加 2026-10-06", got)
+	}
+
+	// 0 = 不限：按卡数补到用光。
+	stub2 := &makeupStub{cells: makeupCells(), balance: 3}
+	s2, a2 := makeupScheduler(t, stub2)
+	s2.SetMakeupCardsPerRound(0)
+	s2.makeupMissed(a2)
+	if got := stub2.usedDates(); len(got) != 3 {
+		t.Errorf("上限 0 时补签提交=%v want 3 条（卡数封顶，旧行为）", got)
+	}
+}
+
+// TestMakeupMissedSkipsAlreadyMadeUpDates 已补登的日期不再提交（makeup_dates 是历史，不是待办）：
+// 最近那个断点已补过就直接往前补，不会撞「date is not broken」把更早的断点一起挡掉。
+func TestMakeupMissedSkipsAlreadyMadeUpDates(t *testing.T) {
+	stub := &makeupStub{cells: makeupCells(), balance: 2, madeUp: []string{"2026-10-07"}}
+	s, a := makeupScheduler(t, stub)
+
+	s.makeupMissed(a)
+
+	got := stub.usedDates()
+	want := []string{"2026-10-06", "2026-10-05"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("补签提交=%v want %v（跳过已补登的 10-07）", got, want)
+	}
+}
+
+// TestMakeupMissedRespectsLaunchDate 补签下界不早于 launch_date：活动上线前的 0 分不是漏签。
+func TestMakeupMissedRespectsLaunchDate(t *testing.T) {
+	stub := &makeupStub{cells: makeupCells(), balance: 3, launch: "2026-10-06"}
+	s, a := makeupScheduler(t, stub)
+
+	s.makeupMissed(a)
+
+	got := stub.usedDates()
+	want := []string{"2026-10-07", "2026-10-06"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("补签提交=%v want %v（10-05 在活动上线前，不补）", got, want)
+	}
+}
+
+// TestMakeupMissedMissingLaunchDateDoesNotSpendCards 契约缺 launch_date：一张卡都不花，也不打 heatmap
+// （先校验后请求：拿不到窗口就先别查日历，省一次只读调用）。
+func TestMakeupMissedMissingLaunchDateDoesNotSpendCards(t *testing.T) {
+	stub := &makeupStub{cells: makeupCells(), balance: 3, launchMissing: true}
+	s, a := makeupScheduler(t, stub)
+
+	s.makeupMissed(a)
+
+	if got := stub.usedDates(); len(got) != 0 {
+		t.Errorf("补签提交=%v want 空（launch_date 缺失不猜窗口）", got)
+	}
+	if n := stub.heatmapHits.Load(); n != 0 {
+		t.Errorf("heatmap 请求=%d want 0（契约不全不查日历）", n)
 	}
 }

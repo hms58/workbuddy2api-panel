@@ -56,6 +56,15 @@ func TestClassify(t *testing.T) {
 		{400, `{"code":11101,"msg":"Unmarshal chat params failed with error: unexpected EOF"}`, ErrBadParams},
 		{400, `Unmarshal chat params failed`, ErrBadParams},
 		{400, `{"code":11101,"msg":"x"}`, ErrBadParams},
+		// 11129 工具定义不合规：确定性请求级错误，分类后不轮转、不罚号。
+		{400, `{"code":11129,"msg":"invalid function call parameters"}`, ErrBadParams},
+		{400, `invalid function call parameters`, ErrBadParams},
+		// 11353（TEI 嵌入后端 413，上游套 500 外壳）：输入过大是请求内容的问题，
+		// 同一 body 换任何账号都是同一句 → 请求级 fail-fast（issue #290）。
+		{500, `{"code":11353,"msg":"Generate embedding failed with error: 11353:generate bemdding by tei failed with status code: [413]"}`, ErrBadParams},
+		// 不带 [413] 的 11353 是 TEI 自身故障，仍按 5xx 处理。
+		{500, `{"code":11353,"msg":"generate embedding by tei failed"}`, ErrServer},
+		{400, `{"extError":{"code":"invalid_function_parameters"}}`, ErrBadParams},
 		// 图片格式/数据错误是确定性请求错误，分类后不轮转、不罚号。
 		{400, `{"code":11101,"msg":"Parse message failed: invalid image_url content at index 2: json: cannot unmarshal string into Go value of type v2.ImageContent"}`, ErrImageInvalid},
 		{400, `{"code":11135,"msg":"invalid_image_data"}`, ErrImageInvalid},
@@ -83,10 +92,11 @@ func TestClassify(t *testing.T) {
 		{500, `boom`, ErrServer},
 		{503, `unavailable`, ErrServer},
 		{200, ``, ErrNone},
-		// 11102「该后端无此模型」：确定性答复，归 ErrModelBlocked（(账号,模型) 负缓存避让）。
-		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelBlocked},
-		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelBlocked},
-		{400, `{"msg":"service info not found"}`, ErrModelBlocked},
+		// 11102「该模型 id 上游不存在」：模型级确定性答复（换遍全池同一句）→ 请求级
+		// ErrModelMissing：不轮转、不罚号（issue #280 实测三号一字不差）。
+		{404, `{"code":11102,"msg":"model [deepseek-v3-2-volc] service info not found"}`, ErrModelMissing},
+		{400, `{"error":{"code":"11102","message":"model service info not found"}}`, ErrModelMissing},
+		{400, `{"msg":"service info not found"}`, ErrModelMissing},
 		// 11158 是账号类型级模型权限拒绝：同一模型换有权限的账号仍可能成功，
 		// 按 (账号, 模型) 避让；不能落入 ErrClient 轮转后误报 503。
 		{400, `{"code":11158,"msg":"model [gpt-5.6-sol] is not allowed for user type [personal_free_user]"}`, ErrModelBlocked},
@@ -150,6 +160,12 @@ func TestClassify(t *testing.T) {
 		{429, `{"code":1,"msg":"too many requests"}`, ErrSoftRate},
 		{429, `{"requestId":"6021","msg":"rate limit"}`, ErrSoftRate},
 		{429, `{"requestId":"6020","msg":"rate limit"}`, ErrSoftRate},
+		// 11134「model provider is temporarily unavailable」：供应商过载，与账号无关。
+		// 落 ErrServer 会按 5xx 罚号 + 换号，而换号撞同一 provider 且打断账号级前缀缓存
+		// （issue #188）。认结构化 code；只有文案、没有 code 的仍是普通 5xx。
+		{500, `{"code":11134,"msg":"the model provider is temporarily unavailable, please retry later or switch to another model","requestId":"01a1b4d1b3f45f4b99c406eb04d68909","retry_policy":{"retry":true,"retry_after":8}}`, ErrUpstreamBusy},
+		{503, `{"code":11134,"msg":"the model provider is temporarily unavailable"}`, ErrUpstreamBusy},
+		{500, `{"msg":"the model provider is temporarily unavailable"}`, ErrServer},
 		// 11148 工具配对断裂：请求内容级（上游「直接重试无效，请新建任务」），
 		// 换号/重试必然同样失败——不得落 ErrClient 白轮转全池。
 		{400, `{"code":11148,"msg":"tool calls and tool results do not match"}`, ErrToolMismatch},
@@ -158,6 +174,14 @@ func TestClassify(t *testing.T) {
 		// 防过宽：相邻错误码不误伤（11140 账号级风控、11115 超长各有归属）。
 		{400, `{"code":11140,"msg":"request illegal"}`, ErrAccountFault},
 		{400, `{"code":11115,"msg":"prompt is too long"}`, ErrPromptTooLong},
+		// 11151 空 text 段（a message has empty content）：请求内容级，出站前由
+		// empty_text_part.go 补位；真打到这里说明补位没覆盖，也不能轮转全池。
+		{400, `{"code":11151,"msg":"a message has empty content"}`, ErrEmptyContent},
+		{400, `{"code": 11151 , "msg":"a message has empty content"}`, ErrEmptyContent},
+		// 只认结构化 code：文案单独出现不算（用户自己的消息里可能就有这句）。
+		{400, `{"msg":"a message has empty content"}`, ErrClient},
+		// 非 400 不认（上游目前只用 400，放宽会让别的状态码误入不轮转通道）。
+		{500, `{"code":11151,"msg":"a message has empty content"}`, ErrServer},
 	}
 	for _, c := range cases {
 		if got := Classify(c.status, c.body); got != c.want {
@@ -226,6 +250,44 @@ func TestParseSoftRateReset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestParseQueueRetryAfter 6020 排队信封的重试口径在 body（data.retry_after，
+// 实测真机：429 + code 6020，data 含 queue_position/retry_after/estimated_wait，
+// 头侧无 Retry-After）。ParseRetryAfter 只认头，拿不到这个口径——
+// parseQueueRetryAfter 补上 body 侧，供末端 429 的 Retry-After 上报使用。
+func TestParseQueueRetryAfter(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want time.Duration
+		ok   bool
+	}{
+		{"6020 真机形态", `{"code":6020,"msg":"queue.waiting.title","requestId":"01a181ca3b67934d01c3f64599c8490c","data":{"queue_position":2502,"queue_size":"999+","retry_after":40,"estimated_wait":12510}}`, 40 * time.Second, true},
+		{"retry_after=0（不该出现的边界）", `{"code":6020,"data":{"retry_after":0}}`, 0, false},
+		{"6021 无 data（queue.full 无等待口径）", `{"code":6021,"msg":"queue.full.title","requestId":"b1bc87ea"}`, 0, false},
+		// 11134 供应商过载：口径在 retry_policy.retry_after（issue #188 生产实测形态）。
+		{"11134 retry_policy 形态", `{"code":11134,"msg":"the model provider is temporarily unavailable, please retry later or switch to another model","requestId":"01a1b4d1b3f45f4b99c406eb04d68909","retry_policy":{"retry":true,"retry_after":8}}`, 8 * time.Second, true},
+		{"11134 retry_policy 无 retry_after", `{"code":11134,"msg":"model unavailable","retry_policy":{"retry":true}}`, 0, false},
+		{"非 JSON", `upstream unavailable`, 0, false},
+		{"空 body", ``, 0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := parseQueueRetryAfter([]byte(c.body))
+			if ok != c.ok {
+				t.Fatalf("ok=%v want %v (body=%s)", ok, c.ok, c.body)
+			}
+			if ok && got != c.want {
+				t.Errorf("got=%v want %v", got, c.want)
+			}
+		})
+	}
+	// 上限封顶：异常大的 retry_after 按 retryAfterSanity 截断，不把天文数字带回
+	//（estimated_wait 是另一个字段不会误入；防上游口径漂移）。
+	if d, ok := parseQueueRetryAfter([]byte(`{"code":6020,"data":{"retry_after":999999}}`)); !ok || d != retryAfterSanity {
+		t.Errorf("cap: got=%v,%v want %v,true", d, ok, retryAfterSanity)
 	}
 }
 
@@ -386,6 +448,66 @@ func TestFetchModelsEffortsDriveBodyDowngrade(t *testing.T) {
 	}
 	if got, _ := m["reasoning_effort"].(string); got != "high" {
 		t.Errorf("reasoning_effort=%v want high (outbound=%s)", m["reasoning_effort"], outbound)
+	}
+}
+
+func TestEffortPolicyWiredThroughChatStream(t *testing.T) {
+	// 策略接线测试：SetEffortPolicy → prepareBody → 出站 JSON。单元测试直接调
+	// applyEffortPolicy，这条补上「客户端实例真的把策略带进请求」的缺口。
+	var outbound []byte
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/console/enterprises/personal/models"):
+			return jsonResp(200, `{"code":0,"data":{"models":[
+				{"id":"glm-5.2","name":"GLM-5.2","maxInputTokens":131072,"maxOutputTokens":8192,"reasoning":{"effort":"high","supportedEfforts":["low","high"]}}
+			],"agents":[{"name":"cli","models":["glm-5.2"]}]}}`), nil
+		case strings.HasSuffix(r.URL.Path, "/v3/config"):
+			return jsonResp(200, `{"code":0,"data":{"models":[]}}`), nil
+		default:
+			outbound, _ = io.ReadAll(r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
+			}, nil
+		}
+	})
+	a := &auth.Auth{AccessToken: "at", UID: "u1"}
+	if _, err := c.FetchModels(a); err != nil {
+		t.Fatalf("fetch models: %v", err)
+	}
+	send := func(body string) map[string]any {
+		t.Helper()
+		rc, status, _, err := c.ChatStream(a, []byte(body), "", ChatMeta{})
+		if err != nil || status != 200 {
+			t.Fatalf("chat: status=%d err=%v", status, err)
+		}
+		rc.Close()
+		var m map[string]any
+		if err := json.Unmarshal(outbound, &m); err != nil {
+			t.Fatalf("outbound unmarshal: %v (%s)", err, outbound)
+		}
+		return m
+	}
+
+	c.SetEffortPolicy(&EffortPolicy{Enabled: true, DefaultEffort: "max", OverrideScope: OverrideScopeLevel})
+	// 客户端没发档位 → 网关补 max 解析后的最高档 high
+	if got := send(`{"model":"glm-5.2","messages":[]}`)["reasoning_effort"]; got != "high" {
+		t.Errorf("filled effort=%v want high", got)
+	}
+	// 网关优先 → 客户端 low 被改写 high
+	if got := send(`{"model":"glm-5.2","reasoning_effort":"low","messages":[]}`)["reasoning_effort"]; got != "high" {
+		t.Errorf("gateway-priority effort=%v want high", got)
+	}
+	// 客户端优先 → 保留 low
+	c.SetEffortPolicy(&EffortPolicy{Enabled: true, ClientPriority: true, DefaultEffort: "max"})
+	if got := send(`{"model":"glm-5.2","reasoning_effort":"low","messages":[]}`)["reasoning_effort"]; got != "low" {
+		t.Errorf("client-priority effort=%v want low", got)
+	}
+	// 策略关闭 → 逐字节透传（只剩既有的支持档钳制，low 本身合规）
+	c.SetEffortPolicy(&EffortPolicy{Enabled: false, DefaultEffort: "max"})
+	if got := send(`{"model":"glm-5.2","messages":[]}`)["reasoning_effort"]; got != nil {
+		t.Errorf("policy off should not inject, got %v", got)
 	}
 }
 
@@ -557,11 +679,12 @@ func TestGlobalBaseByDomain(t *testing.T) {
 		{name: "global 非国际域回落默认", realm: "global", domain: "example.com",
 			wantChat: "https://www.codebuddy.ai", wantBilling: "https://www.codebuddy.ai", wantWeb: "https://www.codebuddy.ai"},
 		// 非 global 账号恒走 CN 三域（realm 决定域，domain 只在 global 内选主机）。
-		// CN 三个 base 本来就不同源：chat/web=workbuddy.cn、billing=codebuddy.cn。
+		// CN 三个 base 同源（2026-10-28 起）：客户端把 chat / billing / web 全打到
+		// www.workbuddy.cn（5.9.3 真机 23 条 checkin + 12 条 resource + 13 条 growth 全在此域）。
 		{name: "空 domain 非 global 走 CN", domain: "",
-			wantChat: "https://www.workbuddy.cn", wantBilling: "https://www.codebuddy.cn", wantWeb: "https://www.workbuddy.cn"},
+			wantChat: "https://www.workbuddy.cn", wantBilling: "https://www.workbuddy.cn", wantWeb: "https://www.workbuddy.cn"},
 		{name: "非国际域非 global 走 CN", domain: "example.com",
-			wantChat: "https://www.workbuddy.cn", wantBilling: "https://www.codebuddy.cn", wantWeb: "https://www.workbuddy.cn"},
+			wantChat: "https://www.workbuddy.cn", wantBilling: "https://www.workbuddy.cn", wantWeb: "https://www.workbuddy.cn"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -659,13 +782,16 @@ func TestChatHTTPNilFallsBackToHTTP(t *testing.T) {
 }
 
 func TestFetchModelsDefaultEffortDualKeyAndSizes(t *testing.T) {
-	// 上游双键：老模型 reasoning.effort（auto），新模型（glm-5.3 系）只有 reasoning.defaultEffort；
+	// 上游双键：老模型 reasoning.effort（hy3），新模型（glm-5.3 系）只有 reasoning.defaultEffort；
 	// credits/maxAllowedSize/canDisableThinking/supportsReasoning 等尺寸与能力字段应一并透出。
+	//
+	// 注：这条用例原先拿 auto 当「老键模型」，但 auto 是客户端自动模式开关、已从
+	// 名单里剔掉（见 clientpick.go 的 autoModeIDs），故换 hy3——它同样只带老键。
 	c := testClient(func(r *http.Request) (*http.Response, error) {
 		return jsonResp(200, `{"code":0,"data":{"models":[
 			{"id":"glm-5.3","maxInputTokens":1000000,"maxOutputTokens":48000,"maxAllowedSize":1000000,"credits":"x0.79","supportsReasoning":true,"reasoning":{"defaultEffort":"high","canDisableThinking":true,"supportedEfforts":["low","high","max"]}},
-			{"id":"auto","maxInputTokens":168000,"maxOutputTokens":32000,"supportsReasoning":true,"reasoning":{"effort":"high"}}
-		],"agents":[{"name":"cli","models":["glm-5.3","auto"]}]}}`), nil
+			{"id":"hy3","maxInputTokens":192000,"maxOutputTokens":64000,"supportsReasoning":true,"reasoning":{"effort":"high"}}
+		],"agents":[{"name":"cli","models":["glm-5.3","hy3"]}]}}`), nil
 	})
 	a := &auth.Auth{AccessToken: "at", UID: "u1"}
 	infos, err := c.FetchModels(a)
@@ -689,8 +815,8 @@ func TestFetchModelsDefaultEffortDualKeyAndSizes(t *testing.T) {
 	if got := c.ModelRate("cn", "glm-5.3"); got != "0.79" {
 		t.Errorf("glm-5.3 ModelRate=%q want 0.79", got)
 	}
-	if au := byID["auto"]; au.DefaultEffort != "high" {
-		t.Errorf("auto DefaultEffort=%q want high (from legacy effort key)", au.DefaultEffort)
+	if au := byID["hy3"]; au.DefaultEffort != "high" {
+		t.Errorf("hy3 DefaultEffort=%q want high (from legacy effort key)", au.DefaultEffort)
 	}
 }
 

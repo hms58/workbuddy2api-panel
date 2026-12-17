@@ -141,7 +141,9 @@ func TestChatMetaCacheKeySource(t *testing.T) {
 		// 即 400 code=11-128 "conversation id missing"）——现造 32 hex，值不可预知，只断言非空。
 		wantConvAny bool
 	}{
-		{"仅粘性键", ChatMeta{CacheKeyID: "sess-abc"}, buildCacheKey("u1", "sess-abc"), buildCacheKey("u1", "sess-abc"), false},
+		// X-Conversation-ID 派生分支的形态是 UUIDv7（真机恒 01a1815d-…），与
+		// prompt_cache_key 的 v4 槽键不同函数、不同值（2026-10-28 形态修正）。
+		{"仅粘性键", ChatMeta{CacheKeyID: "sess-abc"}, buildCacheKey("u1", "sess-abc"), buildTimeOrderedUUID("u1", "sess-abc", ""), false},
 		{"客户端会话优先", ChatMeta{ConversationID: "conv-1", CacheKeyID: "sess-abc"}, buildCacheKey("u1", "conv-1"), "conv-1", false},
 		{"两源皆空", ChatMeta{}, buildCacheKey("u1", ""), "", true},
 	} {
@@ -150,7 +152,8 @@ func TestChatMetaCacheKeySource(t *testing.T) {
 			var gotConv string
 			c := testClient(func(r *http.Request) (*http.Response, error) {
 				gotBody, _ = io.ReadAll(r.Body)
-				gotConv = r.Header.Get("X-Conversation-ID")
+				// headerFold 而非 Get：出站 key 已是官方拼写 X-Conversation-ID
+				gotConv = headerFold(r.Header, "X-Conversation-ID")
 				return &http.Response{StatusCode: 200,
 					Header: http.Header{"Content-Type": []string{"text/event-stream"}},
 					Body:   io.NopCloser(strings.NewReader("data: [DONE]\n\n"))}, nil
@@ -278,7 +281,7 @@ func TestPrepareBodyCacheKeyEquivalence(t *testing.T) {
 	for _, in := range bodies {
 		t.Run(in, func(t *testing.T) {
 			oldBody := InjectPromptCacheKey(PrepareBodyOpt([]byte(in), false), uid, conv)
-			newBody, _, _ := prepareBodyOpt([]byte(in), false, true, nil, nil, nil, uid, conv, true)
+			newBody, _, _ := prepareBodyOpt([]byte(in), false, true, nil, nil, nil, "", nil, uid, conv, true, 0, "", "")
 			if !bytes.Equal(oldBody, newBody) {
 				t.Fatalf("body mismatch\nold=%s\nnew=%s", oldBody, newBody)
 			}

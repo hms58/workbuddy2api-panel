@@ -30,8 +30,12 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/httpauth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
+	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
+	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
@@ -40,6 +44,7 @@ import (
 // Config 面板依赖（main 装配注入）。
 type Config struct {
 	Pool      *pool.Pool
+	ProxyPool *proxypool.Manager
 	Upstream  *upstream.Client
 	Scheduler *scheduler.Scheduler // 手动触发签到/保活；nil 时对应接口返回 501
 	// AutoTasksEnabled 与成长任务开关共用热配置；nil 时只允许手动启动后台任务。
@@ -71,6 +76,24 @@ type Config struct {
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
 
+	// Tasks 任务历史读取源（见 internal/taskhist）；nil 时 /panel/api/tasks 返回 501。
+	// 只读：写入在 scheduler，面板只管展示。
+	Tasks *taskhist.Store
+	// 主动配额扫描（见 internal/quotascan）：全部可为零值，视图随之降级。
+	QuotaScan                *quotascan.Recorder
+	RunQuotaScan             func() int
+	QuotaScanEnabled         func() bool
+	QuotaScanIntervalMinutes int
+	QuotaScanBatch           int
+
+	// RescueToday 今日各类救援次数（narration/toolonly/starved）；nil 时不上报。
+	// 用来把「今天怎么突然多花了钱」变成面板上一眼能看到的数（issue #273）。
+	RescueToday func() map[string]int
+
+	// ReleaseRestriction 立即解除 11140 风控连坐的域级暂停（见 server/restrict.go）；
+	// nil 时该接口返回 501。返回「域 → 原本剩余时长」，空 map = 本来就没暂停。
+	ReleaseRestriction func() map[string]string
+
 	// Usage 逐请求用量记录器（nil = 用量接口返回 501）。
 	Usage *usage.Recorder
 	// RequestLog 请求指标与归档（nil = 对应接口返回 501）。
@@ -89,20 +112,43 @@ type Config struct {
 	// 面板据它在限流提示里标注「已路由至 X」—— 否则用户看到「v4.1 限流」
 	// 会以为服务断了，实际请求已被自动改道到等价模型继续服务。
 	ModelFallback func() map[string]string
+	// ModelLimits 模型限流映射（token/credit 配额 + 命中动作 + 降级链）的共享 tracker。
+	// 与 internal/server 注入的是**同一个实例**：面板改策略、请求路径按同一份策略
+	// 判定，两处各建一个就会出现「页面说还能跑、请求已经被拦」。
+	// nil = 未启用（四个 model_limits 端点统一返回 503）。
+	ModelLimits *ratelimit.Tracker
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
 // 本 mux 的 pattern 均带 /panel 前缀（外层不做前缀剥离）。
 type Panel struct {
-	cfg     Config
-	mux     *http.ServeMux
-	started time.Time
-	logs    *Ring
+	proxyAccountMu sync.Mutex
+	cfg            Config
+	mux            *http.ServeMux
+	started        time.Time
+	logs           *Ring
+
+	// 账号目录热重载（issue #199，见 reload.go）。
+	//   - reloadMu 同时保护下面几个字段与「一次重载的全程」：两次重载不并发，
+	//     面板读状态也不会读到半更新的结果。
+	//   - reloadMissing 是「连续几轮扫描都没见到」的缺席计数：删除要连续
+	//     reloadDeleteConfirm 次确认，避免半写文件/临时移走把账号踢掉。
+	//   - reloadFingerprint 是上次成功重载后的目录内容指纹，轮询据此跳过无变化的轮次。
+	reloadMu            sync.Mutex
+	reloadInterval      time.Duration
+	reloadDeleteConfirm int
+	reloadMissing       map[string]int
+	reloadFingerprint   string
+	reloadLastAt        time.Time
+	reloadLast          ReloadResult
 
 	// logins 进行中的 OAuth 设备授权会话（state → 会话信息）。
 	// poll 成功或超时（loginTTL）后剔除；面板常驻进程，容量天然有界。
 	loginMu sync.Mutex
 	logins  map[string]loginSession
+
+	// quotaScanRun 手动触发的运行态（见 quotascan.go）。
+	qsRun quotaScanRunState
 
 	// taskMu/taskLocks 一键完成任务的 per-account 互斥：同一账号的任务动作
 	// （单任务 / 全量）同时只允许一条在跑。重复点击直接返回 409"仍在执行"，
@@ -110,6 +156,12 @@ type Panel struct {
 	// 不同账号之间不互斥（并行照旧）。TryLock 语义，锁条目常驻（账号数有界）。
 	taskMu    sync.Mutex
 	taskLocks map[string]*sync.Mutex
+
+	// softRateMu/softRateUntil 上游软限流（429）的账号级冷却截止：撞过一次就记下来，
+	// 同一轮里后续任务动作直接快失败，不每个动作都再睡一遍——一轮全量任务有几十个
+	// 动作，逐个睡会让后台作业卡住几十分钟，还占着 taskLocks 把手动触发一起堵死。
+	softRateMu    sync.Mutex
+	softRateUntil map[string]time.Time
 
 	// batchRunning 手动全量运维接口（签到/旅行/活跃/保活/余额）共用的防重入闸门：
 	// 这些动作都是逐号打上游，并发跑两轮 = 每号至少翻倍上游请求，正是批间节流
@@ -122,6 +174,14 @@ type Panel struct {
 	modelsMu      sync.Mutex
 	modelsCacheAt time.Time
 	modelsCache   *modelsCacheEntry
+
+	// convMu/convCache* 对话归集的短 TTL 缓存。归集要读整个归档（上限 100MB），
+	// 面板却是秒级轮询；没有缓存等于每轮都把归档读一遍。键含窗口与 limit，
+	// TTL 见 usageConversations。
+	convMu       sync.Mutex
+	convCacheKey string
+	convCacheAt  time.Time
+	convCache    *reqlog.ConversationReport
 
 	// 任务中心执行队列（taskcenter.go）。
 	queueOnce sync.Once
@@ -136,6 +196,17 @@ type Panel struct {
 	// notifier 排程轮次结束后的汇总通知出口（main 装配期注入 alerting webhook；
 	// nil = 只落面板日志）。装配期设定、运行期只读，不需要锁。
 	notifier func(string)
+
+	// campaignMu 活动查询与领奖同一时刻只跑一轮（campaign.go）。
+	campaignMu sync.Mutex
+	// campaignCacheMu/campaignCache 活动进度查询的短时缓存（campaign.go）。
+	campaignCacheMu sync.Mutex
+	campaignCache   campaignCacheEntry
+	// campaignCodeMu/campaignCode 从官方横幅发现的活动码短时缓存（campaign.go）。
+	campaignCodeMu sync.Mutex
+	campaignCode   campaignCodeEntry
+	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
+	taskLive liveCache
 }
 
 // SetGrowthConcurrency 设置排程轮次的账号间并发（1-4；<=0 视为默认 1）。面板保存配置时热改。
@@ -194,6 +265,11 @@ type loginSession struct {
 	// 国际域 codebuddy.ai 与 workbuddy.ai 同后端不同主机，混用会把请求打到非签发域。
 	// 空 = 老会话/未指定，按 cn 处理（siteOrDefault 归一）。
 	site string
+	// proxyID 本次登录出站钉住的号池节点（空 = 直连）。登录开始时选一次、poll 的
+	// 三个端点都用它，账号落盘后再写成该号的固定绑定（见 bindLoginProxy）：加号用的
+	// 出口与之后做任务用的出口必须是同一条，否则「先在这条 IP 上注册、再换一条用」
+	// 本身就是风控眼里的强关联信号，也查不出这号是哪个出口注册的。
+	proxyID string
 	// processing 该 state 正在落盘（含签到/余额校验等副作用）。前端每 3s 轮询，而成功
 	// 分支的副作用可能耗时数秒：没有这个闸门，第二个并发 poll 会把整段流程再跑一遍。
 	processing bool
@@ -213,6 +289,9 @@ func New(cfg Config) *Panel {
 		started: time.Now(),
 		logs:    NewRing(500),
 		logins:  map[string]loginSession{},
+		// 热重载（issue #199）：默认 2 次连续缺席才删；间隔由 main 按 config 注入。
+		reloadDeleteConfirm: 2,
+		reloadMissing:       map[string]int{},
 	}
 	p.routes()
 	return p
@@ -225,81 +304,131 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/{$}", p.index)
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
-	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
-	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
-	p.mux.HandleFunc("GET /panel/api/error_summary", p.withAuth(p.errorSummary))
-	p.mux.HandleFunc("GET /panel/api/request_metrics", p.withAuth(p.requestMetrics))
-	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
-	p.mux.HandleFunc("GET /panel/api/credit_history", p.withAuth(p.creditHistory))
-	p.mux.HandleFunc("GET /panel/api/models", p.withAuth(p.models))
+	p.mux.HandleFunc("GET /panel/api/overview", p.overview)
+	// 账号目录热重载（issue #199）：脚本/编排服务的确定性入口；后台轮询走同一实现。
+	p.mux.HandleFunc("POST /panel/api/accounts/reload", p.reloadAccounts)
+	p.proxyRoutes()
+	p.mux.HandleFunc("GET /panel/api/logs", p.logsHandler)
+	// 落盘日志按区间导出（zip）：事故复盘「把最近三天发我」不必 SSH 上去翻文件。
+	p.mux.HandleFunc("GET /panel/api/logs/export", p.logsExportHandler)
+	p.mux.HandleFunc("GET /panel/api/error_summary", p.errorSummary)
+	p.mux.HandleFunc("GET /panel/api/request_metrics", p.requestMetrics)
+	p.mux.HandleFunc("GET /panel/api/request_logs", p.requestLogs)
+	// 清空请求事件归档（issue #160）：日志留存归运营自己管，别只能等定期 prune。
+	p.mux.HandleFunc("POST /panel/api/request_logs/clear", p.requestLogsClear)
+	p.mux.HandleFunc("GET /panel/api/credit_history", p.creditHistory)
+	p.mux.HandleFunc("GET /panel/api/tasks", p.taskHistory)
+	p.mux.HandleFunc("GET /panel/api/quotascan", p.quotaScan)
+	p.mux.HandleFunc("POST /panel/api/quotascan/run", p.quotaScanRun)
+	p.mux.HandleFunc("GET /panel/api/models", p.models)
+	// 单模型测试：把一次最小对话钉在指定账号上（issue #334）。旁路观测，不动选号状态。
+	p.mux.HandleFunc("POST /panel/api/models/test", p.modelTest)
 	// (账号 × 模型) 手动开关：运维显式禁用某账号的某模型（永久语义，仅手动解）。
 	// 与上游触发的临时冷却（6004/11102）正交，且手动优先。
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_toggle", p.withAuth(p.modelToggle))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_toggle", p.modelToggle)
+	// 模型规则（面板「模型规则」页）：一批模型的黑/白名单，挂到账号上即刻影响选号。
+	// 与 model_toggle 的手动单点开关并存，两者任一命中都会把该 (账号, 模型) 判为不可用。
+	p.mux.HandleFunc("GET /panel/api/model_rules", p.modelRules)
+	p.mux.HandleFunc("POST /panel/api/model_rules", p.modelRuleSave)
+	p.mux.HandleFunc("POST /panel/api/model_rules/delete", p.modelRuleDelete)
+	p.mux.HandleFunc("POST /panel/api/model_rules/apply", p.modelRuleApply)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/model_rules", p.accountModelRules)
+	// 模型限流映射（面板「模型限流映射」页）：额度策略、命中动作、降级链、导出。
+	// 全部转发到 internal/ratelimit 的 tracker，面板不自己算额度。
+	p.mux.HandleFunc("GET /panel/api/model_limits", p.modelLimits)
+	p.mux.HandleFunc("POST /panel/api/model_limits/policy", p.modelLimitsPolicy)
+	p.mux.HandleFunc("POST /panel/api/model_limits/preview", p.modelLimitsPreview)
+	p.mux.HandleFunc("POST /panel/api/model_limits/export", p.modelLimitsExport)
 	// 封禁账号探活：只读探测上游是否已解封，不 revive、不参与选号。
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/probe_ban", p.withAuth(p.accountProbeBan))
-	p.mux.HandleFunc("POST /panel/api/login/start", p.withAuth(p.loginStart))
-	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
-	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
-	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.withAuth(p.importCockpit))
-	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.withAuth(p.addAPIKey))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.withAuth(p.accountRevive))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.withAuth(p.accountResume))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.withAuth(p.accountCheckin))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.withAuth(p.accountBalance))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.withAuth(p.accountRemove))
-	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.withAuth(p.accountTasks))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.withAuth(p.accountTaskAccept))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept_all", p.withAuth(p.taskAcceptAll))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/claim", p.withAuth(p.accountTaskClaim))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto", p.withAuth(p.accountTaskAuto))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto_all", p.withAuth(p.accountTaskAutoAll))
-	p.mux.HandleFunc("POST /panel/api/tasks/scan_all", p.withAuth(p.tasksScanAll))
-	p.mux.HandleFunc("POST /panel/api/tasks/run_queue", p.withAuth(p.tasksRunQueue))
-	p.mux.HandleFunc("GET /panel/api/tasks/queue", p.withAuth(p.tasksQueueStatus))
-	p.mux.HandleFunc("GET /panel/api/tasks/jobs", p.withAuth(p.taskJobsHandler))
-	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks/job", p.withAuth(p.taskJobStatus))
-	p.mux.HandleFunc("POST /panel/api/checkin_all", p.withAuth(p.checkinAll))
-	p.mux.HandleFunc("GET /panel/api/compensation", p.withAuth(p.compensation))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/compensation", p.withAuth(p.accountCompensation))
-	p.mux.HandleFunc("POST /panel/api/compensation_all", p.withAuth(p.compensationAll))
-	p.mux.HandleFunc("POST /panel/api/travel_all", p.withAuth(p.travelAll))
-	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/travel", p.withAuth(p.accountTravel))
-	p.mux.HandleFunc("POST /panel/api/activity_all", p.withAuth(p.activityAll))
-	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.withAuth(p.keepaliveAll))
-	p.mux.HandleFunc("POST /panel/api/balance_all", p.withAuth(p.balanceAll))
-	p.mux.HandleFunc("GET /panel/api/packages", p.withAuth(p.packages))
-	p.mux.HandleFunc("GET /panel/api/balance_history", p.withAuth(p.balanceHistory))
-	p.mux.HandleFunc("GET /panel/api/school/vouchers", p.withAuth(p.schoolVouchers))
-	p.mux.HandleFunc("GET /panel/api/usage", p.withAuth(p.usage))
-	p.mux.HandleFunc("POST /panel/api/usage/save", p.withAuth(p.usageSave))
-	p.mux.HandleFunc("GET /panel/api/model_probes", p.withAuth(p.modelProbes))
-	p.mux.HandleFunc("GET /panel/api/config", p.withAuth(p.getConfig))
-	p.mux.HandleFunc("POST /panel/api/config", p.withAuth(p.saveConfig))
-	p.mux.HandleFunc("GET /panel/api/update", p.withAuth(p.updateStatus))
-	p.mux.HandleFunc("POST /panel/api/update/check", p.withAuth(p.checkUpdate))
-	p.mux.HandleFunc("POST /panel/api/update/install", p.withAuth(p.installUpdate))
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/probe_ban", p.accountProbeBan)
+	p.mux.HandleFunc("POST /panel/api/login/start", p.loginStart)
+	p.mux.HandleFunc("GET /panel/api/login/poll", p.loginPoll)
+	p.mux.HandleFunc("GET /panel/api/login/regions", p.loginRegions)
+	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.importCockpit)
+	p.mux.HandleFunc("GET /panel/api/accounts/export", p.accountsExport)
+	// 账号搬运的批次备份 / 回滚：导入前留原件快照，导错了能整批还原（见 import.go 末尾的搬运段）。
+	p.mux.HandleFunc("GET /panel/api/accounts/transfer/backups", p.transferBackups)
+	p.mux.HandleFunc("POST /panel/api/accounts/transfer/rollback", p.transferRollback)
+	p.mux.HandleFunc("POST /panel/api/accounts/add_apikey", p.addAPIKey)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.accountRevive)
+	// 只解冷却（可选 {"model":"..."} 只解一个模型），不碰 disabled/paused/熔断（上游 #687）。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/clear_cooldown", p.accountClearCooldown)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.accountDisable)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.accountPause)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/resume", p.accountResume)
+	p.mux.HandleFunc("POST /panel/api/restriction/release", p.restrictionRelease)
+	// 账号分组标签（issue #159）：纯管理维度，落 state.json，供面板按组筛选与组内批量。
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/group", p.accountGroup)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remark", p.accountRemark)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/checkin", p.accountCheckin)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/balance", p.accountBalance)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.accountRemove)
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks", p.accountTasks)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept", p.accountTaskAccept)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/accept_all", p.taskAcceptAll)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/claim", p.accountTaskClaim)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto", p.accountTaskAuto)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/tasks/auto_all", p.accountTaskAutoAll)
+	p.mux.HandleFunc("POST /panel/api/tasks/scan_all", p.tasksScanAll)
+	p.mux.HandleFunc("POST /panel/api/tasks/run_queue", p.tasksRunQueue)
+	p.mux.HandleFunc("GET /panel/api/tasks/queue", p.tasksQueueStatus)
+	p.mux.HandleFunc("GET /panel/api/tasks/jobs", p.taskJobsHandler)
+	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/tasks/job", p.taskJobStatus)
+	p.mux.HandleFunc("POST /panel/api/checkin_all", p.checkinAll)
+	p.mux.HandleFunc("POST /panel/api/travel_all", p.travelAll)
+	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/travel", p.accountTravel)
+	p.mux.HandleFunc("POST /panel/api/activity_all", p.activityAll)
+	p.mux.HandleFunc("POST /panel/api/keepalive_all", p.keepaliveAll)
+	p.mux.HandleFunc("POST /panel/api/balance_all", p.balanceAll)
+	p.mux.HandleFunc("GET /panel/api/packages", p.packages)
+	p.mux.HandleFunc("GET /panel/api/balance_history", p.balanceHistory)
+	p.mux.HandleFunc("GET /panel/api/school/vouchers", p.schoolVouchers)
+	// 运营活动（星巴克等）：批量读进度 + 批量领已达标的奖励。
+	// 只做「读 + 领」——任务本身要客户端真实会话，服务端侧伪造不计数（见 docs/campaign-probe.md）。
+	p.mux.HandleFunc("GET /panel/api/campaign", p.campaignStatus)
+	p.mux.HandleFunc("POST /panel/api/campaign/claim", p.campaignClaim)
+	// 实时任务：直接向每个账号查一次任务表并按 TTL 缓存，供看板定时轮询。
+	// 与 tasks/jobs（后台作业结果）、tasks/scan_all（手动扫描）互补：那两个都要
+	// 有人先动一下，这里不需要。
+	p.mux.HandleFunc("GET /panel/api/tasks/live", p.tasksLive)
+	p.mux.HandleFunc("GET /panel/api/usage", p.usage)
+	p.mux.HandleFunc("POST /panel/api/usage/save", p.usageSave)
+	// 对话级积分归集：一次对话花了多少（只读，扫请求归档，受归档保留期限制）。
+	p.mux.HandleFunc("GET /panel/api/usage/conversations", p.usageConversations)
+	p.mux.HandleFunc("GET /panel/api/model_probes", p.modelProbes)
+	p.mux.HandleFunc("GET /panel/api/config", p.getConfig)
+	p.mux.HandleFunc("POST /panel/api/config", p.saveConfig)
+	// 客户端接入：只生成「路径 + 片段」，不写盘（面板可能在容器里，碰不到客户端机器）。
+	p.mux.HandleFunc("GET /panel/api/agent_config", p.agentConfig)
+	p.mux.HandleFunc("POST /panel/api/model_hidden", p.setModelHidden)
+	p.mux.HandleFunc("POST /panel/api/model_effort", p.setModelEffort)
+	p.mux.HandleFunc("GET /panel/api/update", p.updateStatus)
+	p.mux.HandleFunc("POST /panel/api/update/check", p.checkUpdate)
+	p.mux.HandleFunc("POST /panel/api/update/install", p.installUpdate)
+	// 更新通道探测（issue #198）：分别探版本元数据与资产下载两条路。
+	p.mux.HandleFunc("POST /panel/api/update/probe", p.probeUpdate)
+}
+
+// publicPanelPaths 免鉴权的精确路径：静态页面与脚本本身不含秘密，其余一律要密钥。
+var publicPanelPaths = map[string]struct{}{
+	"/panel/":         {},
+	"/panel/theme.js": {},
+	"/panel/app.js":   {},
 }
 
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
 // 与 401 错误响应全都带上（API 也可能在浏览器里被直接打开）。
+//
+// 鉴权在这里默认拒绝，而不是逐条包在路由上：逐条包的话，新增一条路由忘了包
+// 就是静默公开；这里的失效方向是「忘了登记白名单 → 401」，看得见。
 func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
-	p.mux.ServeHTTP(w, r)
-}
-
-// withAuth 与 server 包同口径的 Bearer 鉴权（经 httpauth 常量时间比较）；
-// api_key 为空时放行。密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求
-// 即用新值（无需重启）。
-func (p *Panel) withAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if !httpauth.VerifyBearer(r, p.apiKey()) {
-			writeErr(w, http.StatusUnauthorized, "invalid_api_key")
-			return
-		}
-		next(w, r)
+	if _, ok := publicPanelPaths[r.URL.Path]; !ok && !httpauth.VerifyBearer(r, p.apiKey()) {
+		// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
+		writeErr(w, http.StatusUnauthorized, "invalid_api_key")
+		return
 	}
+	p.mux.ServeHTTP(w, r)
 }
 
 // apiKey 当前生效密钥（Live 优先，回落静态字段）。
@@ -326,7 +455,7 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 	}
 	out := make([]pool.ExpiryBucket, len(in))
 	for i, b := range in {
-		out[i] = pool.ExpiryBucket{Date: b.Date, ExpireAt: b.ExpireAt, Remain: b.Remain}
+		out[i] = pool.ExpiryBucket{Date: b.Date, ExpireAt: b.ExpireAt, Remain: b.Remain, Estimated: b.Estimated}
 	}
 	return out
 }
@@ -361,6 +490,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 模型降级路由表：前端据它标注「⤳ 已路由至 X」（限流的模型若配了等价模型）。
 		"model_fallback": p.modelFallbackSnapshot(),
 		"accounts":       p.cfg.Pool.List(),
+		"proxy_pool":     p.proxySnapshot(),
 		// model_locks 模型级限流全清单（哪些模型不能用、锁了几个号、还要锁多久，移植上游
 		// PR #120）：与 accounts 的账号池视图互补，前端「模型锁池」表直接渲染。无锁时为 null。
 		"model_locks": p.cfg.Pool.ModelLockView(),
@@ -368,7 +498,42 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
 		"balance_refresh_sec":  p.balanceRefreshSec(),
 		"balance_refreshed_at": p.balanceRefreshedAt(),
+		// 账号目录热重载（issue #199）：面板显示「上次重载时间/结果摘要」。
+		"reload": p.reloadSnapshot(),
+		// 今日救援次数（issue #273）：每条救援都要多打一次上游、重付整段 prompt。
+		"rescue_today": p.rescueToday(),
 	})
+}
+
+// rescueToday 今日各类救援次数；未接回调（或跨天归零后）为空对象。
+func (p *Panel) rescueToday() map[string]int {
+	if p.cfg.RescueToday == nil {
+		return map[string]int{}
+	}
+	return p.cfg.RescueToday()
+}
+
+// reloadSnapshot 热重载状态（面板展示用）。无轮询时 interval_sec=0，前端据此
+// 标注「仅手动」。
+func (p *Panel) reloadSnapshot() map[string]any {
+	at, res := p.ReloadStatus()
+	p.reloadMu.Lock()
+	interval := p.reloadInterval
+	confirm := p.reloadDeleteConfirm
+	p.reloadMu.Unlock()
+	out := map[string]any{
+		"interval_sec":   int(interval.Seconds()),
+		"delete_confirm": confirm,
+	}
+	if !at.IsZero() {
+		out["at"] = at
+		out["added"] = res.Added
+		out["updated"] = res.Updated
+		out["removed"] = res.Removed
+		out["parse_errors"] = res.ParseErrors
+		out["skipped"] = res.Skipped
+	}
+	return out
 }
 
 // balanceRefreshSec 余额后台刷新间隔（秒）；无调度器/未开启时为 0。
@@ -400,11 +565,29 @@ func (p *Panel) updateSnapshot() any {
 // ?since=<RFC3339> 时只返回**该时刻之后**的条目（增量拉取）。面板「运行日志」页
 // 每 5 秒拉一次全量（500 行，~90KB），绝大多数轮次这 500 行根本没变。
 //
+// 增量优先认 ?since_seq=<uint64>（只回 Seq 更大的条目）——这是**唯一可靠**的游标：
+// TS 在同一时钟刻度内的多次写入完全相同（Windows 实测 ~15.6ms 粒度，一次 Write
+// 的多行 + 背靠背的多次 Write 都会撞），按 TS 过滤必然要么重复、要么整批漏掉。
+// 连「带纳秒的原始 TS 串」也救不了同一刻度内的多条。
+//
+// ?since 保留兼容（旧前端 / 手工 curl），语义仍是「TS 严格晚于 since」。
+//
 // 语义与全量一致：响应仍是 {entries, archive_error}，前端把新条目追加到已有列表。
 // 游标过期时客户端自己做一次全量拉（环形缓冲淘汰最旧行时，被淘汰的行不会再来）。
 func (p *Panel) logsHandler(w http.ResponseWriter, r *http.Request) {
 	entries := p.logs.Snapshot()
-	if raw := r.URL.Query().Get("since"); raw != "" {
+	q := r.URL.Query()
+	if raw := q.Get("since_seq"); raw != "" {
+		if since, ok := parseSeqParam(raw); ok {
+			filtered := entries[:0:0] // 新切片：不改 Snapshot 返回的底层数组
+			for _, e := range entries {
+				if e.Seq > since {
+					filtered = append(filtered, e)
+				}
+			}
+			entries = filtered
+		}
+	} else if raw := q.Get("since"); raw != "" {
 		if since, ok := parseSinceParam(raw); ok {
 			filtered := entries[:0:0] // 新切片：不改 Snapshot 返回的底层数组
 			for _, e := range entries {
@@ -416,6 +599,19 @@ func (p *Panel) logsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "archive_error": p.logs.ArchiveError()})
+}
+
+// parseSeqParam 解析 ?since_seq=。
+//
+// 非法值回落全量（与 parseSinceParam 同口径：宁可多给不可少给）。
+// seq 初值是启动时刻的毫秒数（见 NewRing），远大于 0，故 since_seq=0 等价于
+// 全量——正是首次加载想要的语义。
+func parseSeqParam(raw string) (uint64, bool) {
+	v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 // parseSinceParam 解析 ?since= 参数。
@@ -518,6 +714,24 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": rows, "limit": limit})
 }
 
+// requestLogsClear 清空归档目录里的请求事件文件（面板「清空归档」）。
+// 只删 requests-*.jsonl，与定期 prune 同口径；目录里的其它文件不碰。
+// 删除由归档写循环执行（它是文件句柄的唯一持有者），所以这一步是串行的、不会把
+// 正在写的文件删成「已删除但仍在写」。
+func (p *Panel) requestLogsClear(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	res, err := p.cfg.RequestLog.Purge()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	log.Printf("panel: 清空请求事件归档，删除 %d 个文件（%d 字节）", res.Files, res.Bytes)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files": res.Files, "bytes": res.Bytes})
+}
+
 // creditHistory 返回积分变动流水（新的在前），供「运行日志 → 积分历史」展示。
 // limit 默认 200、上限 1000（与 requestLogs 同口径）；可带 uid 精确过滤。
 // 账号昵称在读取时用池快照填充——账本只存 uid，上游改名后旧流水也跟着更新，
@@ -587,7 +801,14 @@ func (p *Panel) nicknames() map[string]string {
 // （有错误明细回 502，一个账号都没有回 503）。
 func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
-	var fetchErrs []string
+	// catalogErrs = 目录探测失败（决定「整份视图是否可信」→ 报 502 / 不写缓存）；
+	// busyErrs = 繁忙度观测失败（**只是少一列**，目录本身已经拿到）。
+	//
+	// 两者必须分开：此前只有 fetchErrs 一个切片，国际版 /v2/chat/busy 恒 404（见
+	// upstream/modelbusy.go）就永久占着一条错误，于是 `len(fetchErrs)==0` 的写缓存条件
+	// 永远不成立——只要池里有 global 账号，模型目录缓存完全失效，面板每次刷新都实打上游。
+	var catalogErrs []string
+	var busyErrs []string
 
 	// refresh=1：强制重探 global 目录（issue #216 现象 3）。此前按钮只是重读 1h 缓存，
 	// 上游目录变了也纹丝不动。CN 侧本来就是每请求直连上游（无缓存），无需处理。
@@ -597,7 +818,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	} else if entry := p.loadModelsCache(); entry != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
-			"models":        entry.models,
+			"models":        p.withLiveFlags(entry.models),
 			"global_source": entry.globalSource,
 			"cached":        true,
 		})
@@ -612,7 +833,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 			cnAcct = acct
 			infos, err := p.cfg.Upstream.FetchModels(acct)
 			if err != nil {
-				fetchErrs = append(fetchErrs, "cn: "+err.Error())
+				catalogErrs = append(catalogErrs, "cn: "+err.Error())
 			} else {
 				for _, mi := range infos {
 					out = append(out, panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP))
@@ -629,7 +850,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 				globalAcct = acct
 				infos := p.cfg.Upstream.FetchGlobalModelInfos(acct)
 				if len(infos) == 0 {
-					fetchErrs = append(fetchErrs, "global: 上游未返回可用模型")
+					catalogErrs = append(catalogErrs, "global: 上游未返回可用模型")
 				} else {
 					efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
 					for _, mi := range infos {
@@ -640,9 +861,11 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 出图模型：目录按 tag 把它们从**对话**列表剔掉了（/v1/models 同样单列），面板
+	// 出图/出视频模型：目录按 tag 把它们从**对话**列表剔掉了（/v1/models 同样单列），面板
 	// 「模型与档位」也必须看得到——否则用户不知道有哪些能调。字段与对话模型同口径，
-	// 另加 image_generation 标记（前端据此标「出图」）。视频不列：没有网关端点。
+	// 另加 image_generation / video_generation 标记（前端据此标「出图」「出视频」）。
+	// 视频端点 2026-11 起已实现（POST /v1/videos/generations + GET /v1/videos/{id}），
+	// 所以视频模型与出图模型同一个口径列出；出图专有的分档实扣（charge_variants）只对 image 生效。
 	//
 	// 倍率口径（2026-10-22 复测，两个个人号直连上游）：
 	//   - 目录**不再给出图模型报 credits**：CN hunyuan-image-alpha 的条目只有
@@ -669,17 +892,21 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, mi := range p.cfg.Upstream.GenerationModels(realm) {
-			if mi.GenerationKind != "image" {
+			if mi.GenerationKind != "image" && mi.GenerationKind != "video" {
 				continue
 			}
 			e := panelModelEntry(realm, mi, nil, "", p.cfg.Upstream.HTTP)
-			e["image_generation"] = true
+			if mi.GenerationKind == "video" {
+				e["video_generation"] = true
+			} else {
+				e["image_generation"] = true
+			}
 			// 有牌价也照样带实测（此前只在 credits 为空时才带，导致 CN 的 5.71 被
 			// x5.00 盖住、用户看到的价格比实付低）。
 			if v, ok := measured[realm+":"+mi.ID]; ok {
 				e["measured_credit"] = v
 			}
-			if variants := p.cfg.Upstream.ImageCharges(realm, mi.ID); len(variants) > 0 {
+			if variants := p.cfg.Upstream.ImageCharges(realm, mi.ID); mi.GenerationKind == "image" && len(variants) > 0 {
 				e["charge_variants"] = variants
 				last := variants[0]
 				for _, v := range variants {
@@ -710,8 +937,8 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 模型繁忙度（官方 /v2/chat/busy，只读观测，见 upstream/modelbusy.go）：与目录同一批
-	// 账号查，附到对应域的行上。查不到就不填字段（不编造）；失败只并入 fetchErrs（目录本身
-	// 已经拿到了，不该因为繁忙度查询失败把整个视图打成 502）。
+	// 账号查，附到对应域的行上。查不到就不填字段（不编造）；失败只并入 busyErrs（目录本身
+	// 已经拿到了，不该因为繁忙度查询失败把整个视图打成 502，更不该阻断目录缓存）。
 	for realm, acct := range map[string]*auth.Auth{"cn": cnAcct, "global": globalAcct} {
 		if acct == nil {
 			continue
@@ -728,7 +955,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 		levels, err := p.cfg.Upstream.ModelBusy(acct, ids)
 		if err != nil {
-			fetchErrs = append(fetchErrs, realm+" busy: "+err.Error())
+			busyErrs = append(busyErrs, realm+" busy: "+err.Error())
 			continue
 		}
 		for _, e := range out {
@@ -740,25 +967,52 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 付费变体（ModelRateLimitCap.paidId，见 upstream/clientpick.go）：客户端菜单把它们
+	// 并进 freeId 那一行；面板这里再列一次是因为面板列表自己拼（不读 /v1/models），
+	// 且这行要和其它行一样带繁忙度/倍率上下文（#310）。放在繁忙度之后：付费 id 不参与
+	// /v2/chat/busy 观测（它本就不是菜单行，多送一个 id 只会换来一条无意义的失败）。
+	for _, realm := range []string{"cn", "global"} {
+		if realm == "global" && !p.cfg.Upstream.GlobalEnabled {
+			continue
+		}
+		for _, mi := range p.cfg.Upstream.PaidVariantModels(realm) {
+			e := panelModelEntry(realm, mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP)
+			if mi.PaidVariantOf != "" {
+				e["paid_variant_of"] = realm + ":" + mi.PaidVariantOf
+			}
+			out = append(out, e)
+		}
+	}
+
 	if len(out) == 0 {
-		if len(fetchErrs) > 0 {
-			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))
+		if errs := append(append([]string{}, catalogErrs...), busyErrs...); len(errs) > 0 {
+			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(errs, "; "))
 			return
 		}
 		writeErr(w, http.StatusServiceUnavailable, "没有可用账号：请先在面板添加账号再查询")
 		return
 	}
 	globalSource := p.cfg.Upstream.GlobalCatalogSource()
-	if len(fetchErrs) == 0 {
+	// 只有目录错误才拒绝写缓存；繁忙度失败不阻断（否则国际版恒 404 会让缓存永久失效）。
+	if len(catalogErrs) == 0 {
 		p.storeModelsCache(&modelsCacheEntry{models: out, globalSource: globalSource})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
-		"models": out,
+		"models": p.withLiveFlags(out),
+		// fetch_errors 分域取数失败清单（域成功但另一域失败时也要让前端看到——
+		// 否则 global 探测失败（如 DNS 抖动 → 5min 负缓存）时页面只剩 CN 模型，
+		// 用户不知道国际模型「为什么没了」。2026-10-25 实案。
+		// 上游已把单一的 fetchErrs 拆成 catalogErrs / busyErrs，这里取目录失败即可
+		// （繁忙度失败另有 busy_errs，前端单独提示）。
+		"fetch_errors": catalogErrs,
 		// global_source global 目录来源（v3-desktop / v3-union / enterprise）。
 		// 前端据此提示「拿到的是回落/降级目录」——issue #216 里用户只看到「少了 11 个模型」，
 		// 完全不知道已经降级到企业端点（那份目录只有 18 条、hy4-preview 的倍率还是旧值）。
 		"global_source": globalSource,
+		// busy_errs 繁忙度观测失败明细（目录不受影响）：国际版没有 /v2/chat/busy，
+		// 首轮会在这里出现一条，之后按域短路不再产生。
+		"busy_errs": busyErrs,
 	})
 }
 
@@ -778,6 +1032,62 @@ func (p *Panel) storeModelsCache(entry *modelsCacheEntry) {
 	defer p.modelsMu.Unlock()
 	p.modelsCache = entry
 	p.modelsCacheAt = time.Now()
+}
+
+// withLiveFlags 给模型条目补运行期标记（每次响应按 live 快照现算，不写进 60s
+// 缓存：面板里切换「下游可见」或改思考档位策略后，同一缓存周期内也要立刻看到变化）。
+//
+//   - hidden：是否对下游暴露（models.hidden）；
+//   - gateway_policy_enabled：思考档位策略是否开启（关闭时行内「网关档位」下拉置灰）；
+//   - gateway_effort：按当前策略算出的**实际会注入的档位**——先按
+//     model_defaults → 全局 default_effort 求目标档，再由模型真实支持的档位解析
+//     （与出站 applyEffortPolicy 同一套 ResolveGatewayEffort，列表与注入不再漂移）。
+//   - gateway_effort_wanted：解析前的目标档。与 gateway_effort 不同即说明该模型
+//     不支持这一档、会降级（前端据此给「默认网关档位」下拉做实时提示）。
+//
+// 返回浅拷贝切片，缓存条目本身不被改写——并发请求共享同一份缓存。
+func (p *Panel) withLiveFlags(entries []map[string]any) []map[string]any {
+	var hidden map[string]struct{}
+	policy := upstream.EffortPolicy{}
+	if p.cfg.Live != nil {
+		s := p.cfg.Live.Load()
+		hidden = s.HiddenModels
+		policy = upstream.EffortPolicy{
+			Enabled:        s.ThinkingEnabled,
+			DefaultEffort:  s.ThinkingDefaultEffort,
+			ClientPriority: s.ThinkingClientPriority,
+			OverrideScope:  s.ThinkingOverrideScope,
+			ModelDefaults:  s.ThinkingModelDefaults,
+		}.Normalized()
+	}
+	out := make([]map[string]any, len(entries))
+	for i, e := range entries {
+		cp := make(map[string]any, len(e)+3)
+		for k, v := range e {
+			cp[k] = v
+		}
+		if id, ok := e["id"].(string); ok {
+			_, hide := hidden[id]
+			cp["hidden"] = hide
+			cp["gateway_policy_enabled"] = policy.Enabled
+			realm, bare, hasRealm := strings.Cut(id, ":")
+			if !hasRealm {
+				realm, bare = "", id
+			}
+			supported, _ := e["supported_efforts"].([]string)
+			want := policy.DefaultEffortFor(realm, bare)
+			if eff := upstream.ResolveGatewayEffort(want, supported); eff != "" {
+				cp["gateway_effort"] = eff
+			}
+			// 目标档独立给出（即使解析不出实际档也保留）：前端拿它与 gateway_effort
+			// 对比，判断「这个模型会降级吗」，进而给默认档下拉做聚合提示。
+			if want != "" {
+				cp["gateway_effort_wanted"] = want
+			}
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 // panelModelEntry 构造单个模型条目（两域共用）：id 带 realm 前缀（调用值即显示值），
@@ -887,6 +1197,31 @@ func (p *Panel) accountRevive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// accountClearCooldown 只解冷却：body 可选 {"model":"glm-5.3"}，给了就只删该模型
+// 的冷却条目；不给则清整个冷却域（账号级 until + 全部模型条目）。
+//
+// 与 accountRevive 的分工是刻意的：revive 是「无条件恢复」（含 disabled / paused /
+// 熔断），本入口只碰冷却，解一个模型的 6004 不该把禁用号顺带放回池子。
+func (p *Panel) accountClearCooldown(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if _, ok := p.cfg.Pool.Status(uid); !ok {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req) // 空 body / 非法 JSON 按「清整个冷却域」处理
+	}
+	// 面板展示的模型名可能是 routeModel 形态（"global:xxx"），而 modelCooldowns
+	// 的键是裸名（handler.applyErrorPolicy 写入前 SplitRealmPrefix 过）。
+	_, model := upstream.SplitRealmPrefix(strings.TrimSpace(req.Model))
+	p.cfg.Pool.ClearCooldown(uid, model)
+	log.Printf("panel: clear_cooldown uid=%s model=%q（人工解冷却，不动禁用/暂停/熔断）", uid, model)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "model": model})
+}
+
 // accountDisable 人工禁用（不再参与选号，需面板 revive 或重登恢复）。
 func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -936,8 +1271,66 @@ func (p *Panel) accountResume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// restrictionRelease 立即解除 11140 风控连坐的域级暂停（人工判断「这一波过去了」）。
+// 幂等：没有暂停时返回空 map。回显被解除的域与原本剩余时长，前端据此提示。
+func (p *Panel) restrictionRelease(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseRestriction == nil {
+		writeErr(w, http.StatusNotImplemented, "restriction release unavailable")
+		return
+	}
+	released := p.cfg.ReleaseRestriction()
+	log.Printf("panel: 手动解除风控连坐暂停 %v", released)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": released})
+}
+
+// accountGroup 设置 / 清除账号分组标签（body: {"group":"..."}，空串 = 取消分组）。
+// 纯管理维度：不参与选号 / 计费 / 鉴权，只影响面板按组筛选与组内批量操作。
+// 返回库里真正落下的值——超长会被池层截断，前端据此回显而不是显示用户输入的原值。
+func (p *Panel) accountGroup(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		Group string `json:"group"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !p.cfg.Pool.SetGroup(uid, req.Group) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	group := ""
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		group = st.Group
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": group})
+}
+
+// accountRemark 设置 / 清除账号备注（body: {"remark":"..."}，空串 = 清除）。
+// 纯管理维度：落 state.json，跨浏览器保留；与 accountGroup 同形。
+func (p *Panel) accountRemark(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	var req struct {
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if !p.cfg.Pool.SetRemark(uid, req.Remark) {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	remark := ""
+	if st, ok := p.cfg.Pool.Status(uid); ok {
+		remark = st.Remark
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "remark": remark})
+}
+
 // accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
-// 与 scheduler.RunCheckinNow 的单号语义一致。
+// 与 scheduler.RunCheckinNow 的单号语义一致。国际版（global）2026-12-16 起活动已开放
+// （每日 25 积分 + 3/7/14 天累计里程碑），不再按 realm 跳过。
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	a := p.cfg.Pool.AuthByUID(uid)
@@ -945,40 +1338,48 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account not found")
 		return
 	}
-	if a.IsGlobal() {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":           true,
-			"realm":        "global",
-			"skipped":      true,
-			"skip_reason":  "国际区账号不适用国内区签到",
-			"checkin_done": false,
-		})
-		return
-	}
 	checkinMsg := ""
 	checkinDone := false
+	// checkin_state 是「这次签到到底发生了什么」的权威答复，四态见 upstream.CheckinState：
+	// checked（本次真签到、上游发了积分）/ already（今天早就签过、一个积分都没发）/
+	// pending（上游处理中，可稍后重试）/ failed。前端据此出文案与配色——只凭
+	// checkin_done 会把 already 和 checked 说成同一句话（同类项目 hub#875 的坑）。
+	checkinState := ""
+	checkinCredit, checkinCreditKnown := 0, false
 	// 企业版无签到体系（上游 400 code 10001「企业账号不支持该操作」）：不发起该调用，
 	// 端点退化为「刷新额度」——企业额度走 get-enterprise-user-usage 口径（见 upstream）。
 	// 前端对企业号不渲染「签到」按钮；此处是 API 侧防御（外部脚本/旧缓存前端仍可能调用）。
 	if !a.SupportsPersonalGrowth() {
+		checkinState = "skipped"
 		// 静态 API Key 与企业版同列：都没有签到端点可调，但余额照旧刷新（企业口径）。
 		if a.IsAPIKey() {
 			checkinMsg = "API Key 账号无签到体系（已跳过签到，仅刷新额度）"
 		} else {
 			checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
 		}
-	} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
-		// 幂等拒绝同样是「今日已签」，标记后按钮显示「已签」。
-		if upstream.IsAlreadyCheckin(err) {
+	} else {
+		receipt, err := p.cfg.Upstream.CheckinReceipt(a)
+		checkinState = string(receipt.State)
+		checkinMsg = receipt.Msg
+		if err != nil && checkinMsg == "" {
+			checkinMsg = err.Error()
+		}
+		// 幂等拒绝（already）同样是「今日已签」，标记后按钮显示「已签」。
+		if receipt.State == upstream.CheckinChecked || receipt.State == upstream.CheckinAlready {
 			p.cfg.Pool.NoteCheckinDone(uid)
 			checkinDone = true
 		}
-	} else {
-		p.cfg.Pool.NoteCheckinDone(uid)
-		checkinDone = true
+		// 积分只取上游这次真实发放的数：already 没发、失败没发，都不能给数字。
+		if receipt.State == upstream.CheckinChecked && receipt.CreditKnown {
+			checkinCredit, checkinCreditKnown = receipt.Credit, true
+		}
 	}
-	resp := map[string]any{"ok": checkinDone, "realm": "cn", "checkin_done": checkinDone}
+	// realm 取账号真值，不写字面量：CN 与国际号走同一条签到链，硬写 "cn" 会让国际号拿到错误回显。
+	// （历史：曾有 global 提前返回分支，判据曾依赖它；现已移除。）
+	resp := map[string]any{"ok": checkinDone, "realm": a.Realm(), "checkin_done": checkinDone, "checkin_state": checkinState}
+	if checkinCreditKnown {
+		resp["checkin_credit"] = checkinCredit
+	}
 	if a.IsEnterprise() {
 		resp["enterprise"] = true
 	}
@@ -1038,7 +1439,25 @@ func (p *Panel) accountBalance(w http.ResponseWriter, r *http.Request) {
 
 // accountRemove 移除账号：先出池（立即落盘 state），再删 auth 文件。
 func (p *Panel) accountRemove(w http.ResponseWriter, r *http.Request) {
+	p.proxyAccountMu.Lock()
+	defer p.proxyAccountMu.Unlock()
+	// 与目录热重载串行化（issue #199 风险 3）：重载正在对齐池时插入一次移除，
+	// 可能出现「重载刚按扫描结果 upsert 回来、这边又删掉」的交错，两边都以为
+	// 自己是对的。锁序固定为 proxyAccountMu → reloadMu → pool.mu：全仓只有本函数
+	// 同时持有前两个（proxies.go 那两处只取 proxyAccountMu），不存在反向路径。
+	p.reloadMu.Lock()
+	defer p.reloadMu.Unlock()
 	uid := r.PathValue("uid")
+	if p.cfg.Pool.AuthByUID(uid) == nil {
+		writeErr(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if p.cfg.ProxyPool != nil {
+		if err := p.cfg.ProxyPool.Unbind(uid); err != nil {
+			writeErr(w, http.StatusInternalServerError, "save account proxy binding failed")
+			return
+		}
+	}
 	a := p.cfg.Pool.Remove(uid)
 	if a == nil {
 		writeErr(w, http.StatusNotFound, "account not found")
@@ -1178,6 +1597,10 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 // balanceAll 手动全量刷新余额：并发查上游、写回池内 credits（含解冻语义），
 // 完成后返回——面板紧接着拉 overview 即是最新值。账号量小（个位数），
 // 同步等待（上限受短 RPC 超时约束）比"触发后盲刷"体验更确定。
+//
+// 日志带调用来源：这条路径**只能**由面板 refresh 按钮触发，运维看到「没人点也刷新了」
+// 时无从判断是谁打的（issue #249），把 RemoteAddr/UA 打出来即可区分浏览器误触、
+// 开着旧标签页的机器、或持有面板 key 的脚本。
 func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 	if !p.tryStartBatch(w, "全量余额刷新") {
 		return
@@ -1189,7 +1612,7 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Scheduler.RunBalanceRefreshNow()
 	p.syncNicknames()
-	log.Printf("panel: 手动全量余额刷新完成")
+	log.Printf("panel: 手动全量余额刷新完成 src=%s ua=%q", r.RemoteAddr, r.UserAgent())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accounts": p.cfg.Pool.List()})
 }
 
@@ -1322,6 +1745,58 @@ func (p *Panel) usageSave(w http.ResponseWriter, r *http.Request) {
 	}
 	p.cfg.Usage.Save()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// convCacheTTL 对话归集缓存的存活时间。面板 5 秒轮询一次，而归集要按文件从新到旧
+// 读归档（默认预算 32MB）；缓存把「每轮一次全量扫描」压成「TTL 内最多一次」。
+const convCacheTTL = 5 * time.Second
+
+// usageConversations 返回按会话键归集的用量：一次对话花了多少。
+//
+// 只读、扫请求归档，受归档保留期与扫描预算限制（见 reqlog.Conversations）。
+// limit 默认 50、最大 200；支持 account / model / from / to 过滤，与 request_logs
+// 同口径。归档关闭时 enabled=false + 空列表：前端据此显示「不可用」，而不是
+// 「没有对话」。
+func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	// 缓存键用原始查询串而不是解析后的时间：解析会丢掉「非法参数」与「没给参数」
+	// 的区别，两者归一到同一份结果没问题，但缓存键跟着解析值走会多算/少算。
+	cacheKey := strings.Join([]string{
+		strconv.Itoa(limit), q.Get("account"), q.Get("model"), q.Get("from"), q.Get("to"),
+	}, "\x00")
+	p.convMu.Lock()
+	if p.convCache != nil && p.convCacheKey == cacheKey && time.Since(p.convCacheAt) < convCacheTTL {
+		rep := *p.convCache
+		p.convMu.Unlock()
+		writeJSON(w, http.StatusOK, rep)
+		return
+	}
+	p.convMu.Unlock()
+
+	rep, err := p.cfg.RequestLog.Conversations(reqlog.Filter{
+		Account: q.Get("account"),
+		Model:   q.Get("model"),
+		From:    parseTimeParam(q.Get("from")),
+		To:      parseTimeParam(q.Get("to")),
+	}, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	p.convMu.Lock()
+	p.convCache, p.convCacheKey, p.convCacheAt = &rep, cacheKey, time.Now()
+	p.convMu.Unlock()
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // packages 返回全部账号的积分包构成，供「积分构成」视图对比。

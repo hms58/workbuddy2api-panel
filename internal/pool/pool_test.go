@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -1851,6 +1852,37 @@ func TestReserveCreditsParksAccount(t *testing.T) {
 	}
 }
 
+// TestReserveCreditsByRealm 按域覆盖（issue #147）：cn 留 1000 养号、global 只留 350
+// 接低流量模型——同一张表里各写各的；未写的域回落全局阈值；0 = 该域关闭。
+func TestReserveCreditsByRealm(t *testing.T) {
+	withNoPickGap(t)
+	p := New("")
+	cnA := &auth.Auth{UID: "cnA"}
+	glA := &auth.Auth{UID: "glA", Domain: "u.workbuddy.ai"} // domain 推断 → global（Auth 无公开的 realm 写入口）
+	glA.BackfillRealm()
+	p.Add(cnA)
+	p.Add(glA)
+	p.SetCredits("cnA", 900, 1000)
+	p.SetCredits("glA", 900, 1000)
+	p.SetReserveCredits(1000)
+	p.SetReserveCreditsByRealm(map[string]int64{"global": 350})
+
+	// global 覆盖生效：900 > 350 → 不停牌；cn 未写 → 用全局 1000 → 停牌。
+	if st, _ := p.Status("glA"); st.ReserveBlocked {
+		t.Fatalf("global 900 应高于覆盖阈值 350: %+v", st)
+	}
+	if st, _ := p.Status("cnA"); !st.ReserveBlocked {
+		t.Fatalf("cn 未写覆盖，900 <= 全局 1000 应停牌: %+v", st)
+	}
+
+	// 覆盖 0 = 该域关闭：global 余额再低也不停牌。
+	p.SetCredits("glA", 1, 100)
+	p.SetReserveCreditsByRealm(map[string]int64{"global": 0})
+	if st, _ := p.Status("glA"); st.ReserveBlocked {
+		t.Fatalf("覆盖 0 应关闭该域阈值: %+v", st)
+	}
+}
+
 func TestPickPrefersExpiringByVirtualWeight(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
@@ -1907,8 +1939,8 @@ func TestPreferExpiringDisabledRestoresWeight(t *testing.T) {
 	p.SetCreditsDetailed("b", 100, 100, 0, time.Time{}, 0)
 
 	p.mu.Lock()
-	we := p.routingWeightOf(p.byUID["a"], 100, now)
-	wn := p.routingWeightOf(p.byUID["b"], 100, now)
+	we := p.routingWeightOf(p.byUID["a"], 100, now, 0)
+	wn := p.routingWeightOf(p.byUID["b"], 100, now, 0)
 	p.mu.Unlock()
 	if we != wn*expiringVirtualSlots {
 		t.Fatalf("enabled expiring weight=%v want %v", we, wn*expiringVirtualSlots)
@@ -1917,8 +1949,8 @@ func TestPreferExpiringDisabledRestoresWeight(t *testing.T) {
 	p.SetPreferExpiring(false, 0)
 
 	p.mu.Lock()
-	wa := p.routingWeightOf(p.byUID["a"], 100, now)
-	wb := p.routingWeightOf(p.byUID["b"], 100, now)
+	wa := p.routingWeightOf(p.byUID["a"], 100, now, 0)
+	wb := p.routingWeightOf(p.byUID["b"], 100, now, 0)
 	p.mu.Unlock()
 	if wa != wb {
 		t.Fatalf("disabled expiring weights differ: %v/%v", wa, wb)
@@ -2284,6 +2316,26 @@ func TestStatusExposesSessionDeadFails(t *testing.T) {
 	}
 }
 
+// TestStatusExposesDomain 同一 realm 下有多个凭证签发方，上游按签发方整批清退
+// （#296：cn 域 23 个 codebuddy.cn 号被清 21，同形态的 workbuddy.cn 号全活）。
+// realm 分组看不出「哪一批没了」，所以 domain 必须原值透出。
+func TestStatusExposesDomain(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1", Domain: "www.codebuddy.cn"})
+	st, ok := p.Status("u1")
+	if !ok || st.Domain != "www.codebuddy.cn" {
+		t.Fatalf("Domain=%q want www.codebuddy.cn", st.Domain)
+	}
+	b, _ := json.Marshal(st)
+	var wire map[string]any
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire["domain"] != "www.codebuddy.cn" {
+		t.Fatalf("JSON 字段 domain 缺失或值不对: %s", b)
+	}
+}
+
 // TestNextDay4AMIsCST 硬冷却的「次日 04:00」是北京 04:00（签到按上游自然日恢复），
 // 不随宿主时区漂移：UTC 13:00（= 北京 21:00）之后最近的是北京次日 04:00 = 20:00Z。
 func TestNextDay4AMIsCST(t *testing.T) {
@@ -2291,5 +2343,200 @@ func TestNextDay4AMIsCST(t *testing.T) {
 	want := time.Date(2026, 10, 21, 20, 0, 0, 0, time.UTC) // 北京 10-22 04:00
 	if got := nextDay4AM(now); !got.Equal(want) {
 		t.Fatalf("nextDay4AM=%v want %v", got, want)
+	}
+}
+
+// TestDisabledAccountReportsZeroCredits 禁用账号的 /status 积分报 0。
+//
+// 为什么值得钉（20261116 实测）：账号被封后余额是最后一次成功刷新时的冻结快照，
+// 实测有账号封禁三周仍显示 4,552（其中 2,700 的包早已过期）。/status 的语义是
+// 「当前可用量」，把快照当可用量会让总额/积分保底/路由排序全部基于死数据 ——
+// 这类错误不报错，只是给出看似合理的数字。
+//
+// 暂停号不受影响：它照常保号、余额仍会刷新，积分是真的。
+func TestDisabledAccountReportsZeroCredits(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCredits("u1", 4552, 4842)
+
+	if st, ok := p.Status("u1"); !ok || st.Credits != 4552 {
+		t.Fatalf("禁用前 credits = %d, want 4552", st.Credits)
+	}
+
+	p.Disable("u1", "test disable")
+	st, ok := p.Status("u1")
+	if !ok {
+		t.Fatal("账号应仍在池中")
+	}
+	if st.Credits != 0 || st.CreditsTotal != 0 {
+		t.Errorf("禁用后应报 0（快照不是可用量），实际 credits=%d total=%d", st.Credits, st.CreditsTotal)
+	}
+
+	// 暂停号不受影响：积分是真的（照常保号、余额仍刷新）。
+	p.ReviveDisabled("u1")
+	p.Pause("u1")
+	if st, _ := p.Status("u1"); st.Credits != 4552 {
+		t.Errorf("暂停号应保留真实积分，实际 %d", st.Credits)
+	}
+}
+
+// TestStatusExposesRenewDead 钉住「不可续期」这一态的透出（issue #296）。
+//
+// 上游今天批量清 refresh session 之后，我们自己的号池也有 25/29 个号落入这个态：
+// refresh 恒 12153、access token 还没过期、chat 照样 200。此前它和普通「可用」在面板上
+// 长得一模一样，而两者的处置完全不同（一个等一等会自己好，一个只会走到某天断服）。
+func TestStatusExposesRenewDead(t *testing.T) {
+	p := New("")
+	exp := time.Now().Add(15 * 24 * time.Hour).Truncate(time.Second)
+	p.Add(&auth.Auth{UID: "u1", ExpiresAt: exp.Unix()})
+	if st, _ := p.Status("u1"); st.RenewDead {
+		t.Fatal("未标记前不该是 renew_dead")
+	}
+	p.MarkRenewDead("u1", "revoked")
+	st, ok := p.Status("u1")
+	if !ok || !st.RenewDead {
+		t.Fatalf("MarkRenewDead 后 RenewDead=%v want true", st.RenewDead)
+	}
+	if !st.AccessExpires.Equal(exp) {
+		t.Errorf("AccessExpires=%v want %v（面板倒计时要靠它）", st.AccessExpires, exp)
+	}
+	b, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := wire["renew_dead"]; !ok || v != true {
+		t.Fatalf("JSON 字段 renew_dead 缺失或值不对: %s", b)
+	}
+	if _, ok := wire["access_expires"]; !ok {
+		t.Fatalf("JSON 字段 access_expires 缺失: %s", b)
+	}
+	// refresh 成功（ClearSessionDead）= 续期链路又通了，标记必须自己撤掉，
+	// 否则重登后的号会永远挂着「不可续期」的假警报。
+	p.ClearSessionDead("u1")
+	if st, _ := p.Status("u1"); st.RenewDead {
+		t.Error("ClearSessionDead 后 RenewDead 仍为 true")
+	}
+}
+
+// newDispatchPool 建一个只含指定 uid 的池（出站节拍测试用）。
+func newDispatchPool(t *testing.T, uids ...string) *Pool {
+	t.Helper()
+	p := New("")
+	for _, uid := range uids {
+		p.Add(&auth.Auth{UID: uid})
+	}
+	return p
+}
+
+// dispatchEntry 取出 uid 的运行态条目（读 p.byUID 需要在 p.mu 下）。
+func dispatchEntry(t *testing.T, p *Pool, uid string) *entry {
+	t.Helper()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		t.Fatalf("uid %q not in pool", uid)
+	}
+	return e
+}
+
+// noJitter 固定抖动为 0（注入确定性随机源用）。
+func noJitter(int64) int64 { return 0 }
+
+// 同一账号：第一次立即出站，间隔内出站要等剩余时间，间隔外立即。
+func TestReserveDispatchSpacesSameAccount(t *testing.T) {
+	p := newDispatchPool(t, "u1")
+	p.SetDispatchGate(100*time.Millisecond, 0, 0)
+	e := dispatchEntry(t, p, "u1")
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	if w := p.reserveDispatch(e, t0, p.dispatch, noJitter); w != 0 {
+		t.Fatalf("首次出站不该等，got %v", w)
+	}
+	if w := p.reserveDispatch(e, t0.Add(30*time.Millisecond), p.dispatch, noJitter); w != 70*time.Millisecond {
+		t.Fatalf("间隔内出站应等 70ms，got %v", w)
+	}
+	if w := p.reserveDispatch(e, t0.Add(200*time.Millisecond), p.dispatch, noJitter); w != 0 {
+		t.Fatalf("槽位到点后不该等，got %v", w)
+	}
+	if w := p.reserveDispatch(e, t0.Add(250*time.Millisecond), p.dispatch, noJitter); w != 50*time.Millisecond {
+		t.Fatalf("下一槽位前应等 50ms，got %v", w)
+	}
+}
+
+// 节拍按账号隔离：一个号在等，另一个号不受影响。
+func TestReserveDispatchPerAccount(t *testing.T) {
+	p := newDispatchPool(t, "u1", "u2")
+	p.SetDispatchGate(100*time.Millisecond, 0, 0)
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	p.reserveDispatch(dispatchEntry(t, p, "u1"), t0, p.dispatch, noJitter)
+	if w := p.reserveDispatch(dispatchEntry(t, p, "u2"), t0, p.dispatch, noJitter); w != 0 {
+		t.Fatalf("另一个账号不该被 u1 的节拍拖住，got %v", w)
+	}
+}
+
+// 抖动含端点：注入最大随机值时应等到 gap+jitter。
+func TestReserveDispatchJitterUpperBound(t *testing.T) {
+	p := newDispatchPool(t, "u1")
+	p.SetDispatchGate(100*time.Millisecond, 50*time.Millisecond, 0)
+	maxJitter := func(n int64) int64 { return n - 1 }
+	e := dispatchEntry(t, p, "u1")
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	p.reserveDispatch(e, t0, p.dispatch, maxJitter)
+	if w := p.reserveDispatch(e, t0, p.dispatch, maxJitter); w != 150*time.Millisecond {
+		t.Fatalf("gap+jitter 应等 150ms，got %v", w)
+	}
+}
+
+// 排队超过 dispatch_max_wait：放弃预约立即出站，并从 now 重新起算，
+// 不让后续请求继续排在已经作废的槽位后面。
+func TestReserveDispatchMaxWaitBypass(t *testing.T) {
+	p := newDispatchPool(t, "u1")
+	p.SetDispatchGate(100*time.Millisecond, 0, 50*time.Millisecond)
+	e := dispatchEntry(t, p, "u1")
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	p.reserveDispatch(e, t0, p.dispatch, noJitter) // dispatchAt = t0+100
+	if w := p.reserveDispatch(e, t0.Add(10*time.Millisecond), p.dispatch, noJitter); w != 0 {
+		t.Fatalf("超出排队上限应直接出站，got %v", w)
+	}
+	if want := t0.Add(110 * time.Millisecond); !e.dispatchAt.Equal(want) {
+		t.Fatalf("跳过槽位后 dispatchAt=%v want %v（应从 now 重新起算）", e.dispatchAt, want)
+	}
+}
+
+// 关闭 / 未知 uid 走快路径：不预约、不等待。
+func TestDispatchWaitFastPaths(t *testing.T) {
+	p := newDispatchPool(t, "u1")
+	if d := p.DispatchWait(nil, "u1"); d != 0 {
+		t.Fatalf("gap/jitter 均 0 时不该等，got %v", d)
+	}
+	p.SetDispatchGate(time.Hour, 0, 0)
+	if d := p.DispatchWait(context.Background(), "nope"); d != 0 {
+		t.Fatalf("未知 uid 不该等，got %v", d)
+	}
+	if d := p.DispatchWait(context.Background(), ""); d != 0 {
+		t.Fatalf("空 uid 不该等，got %v", d)
+	}
+}
+
+// ctx 取消立即返回：客户端已断连，不继续排队（槽位不回收，最坏浪费一个间隔）。
+func TestDispatchWaitRespectsCancel(t *testing.T) {
+	p := newDispatchPool(t, "u1")
+	p.SetDispatchGate(time.Hour, 0, 0)
+	p.DispatchWait(context.Background(), "u1") // 领走第一个槽位
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	d := p.DispatchWait(ctx, "u1")
+	if d > 2*time.Second {
+		t.Fatalf("ctx 已取消应立即返回，等了 %v", d)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("ctx 已取消应立即返回，实际耗时 %v", elapsed)
 	}
 }

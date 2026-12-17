@@ -4,13 +4,12 @@
 // （data/desktop-task-protocol.md）——
 //   - first_buddy（+300 分）：report（前置解锁）→ agreement → buddy/first
 //   - chat_5（+100 分）：累计 5 条 chat_request_send 上报
-//   - Model_chat_GLM5.2（+100 分）：accept → 用 glm-5.2 真实对话一次 → 上报（模型字段对齐）
 //   - RichMeow_Chat：桌面指纹（workbuddy-desktop）完整对话事件链，纯 API 可点亮（三账号实测）
-//   - Buddy_App / Buddy_App_QQ：buddyapp 五连事件，纯 API 可点亮（两账号实测）
+//   - Buddy_App：buddyapp 五连事件，纯 API 可点亮（两账号实测）
 //   - automation_1：automated_task_create_suc 事件，纯 API 可点亮（两账号实测）
 //   - Library_read：web 域 web_element_click(library_doc_intro_click)（三账号实测）
-//   - template_5 / playbook_prompt / create_canvas：asar 逆向出的判据事件
-//     （template_used / playbook_prompt_send / wbx_design_canvas_*），纯 API 可点亮（三账号实测）
+//   - template_5 / playbook_prompt：asar 逆向出的判据事件
+//     （template_used / playbook_prompt_send），纯 API 可点亮（三账号实测）
 //   - expert_5 / Expert_team_use_3：真实专家列表 + 召唤链 + 真实 chat（服务端 requestId）
 //   - expert_actual_use（三账号实测）
 //   - expert_use_* 系列（中国电商运营专家 / 抖音策略师 / 商家宣传页与海报设计师 / 直播电商教练）：
@@ -19,6 +18,8 @@
 //
 // 仍未破解：skill_1（疑似要求真实 Skill 工具调用）。
 // 不做：Expert_lighthouse（需真实连接器授权）、Expert_Philanthropy（真实捐款）。
+// 已下架（上游列表里没有，动作代码一并删除）：Model_chat_GLM5.2 / Buddy_App_QQ /
+// create_canvas / black_cat。
 //
 // 已领取任务不重复执行，已达标未领奖的任务只领奖，不重复消耗对话配额。
 package panel
@@ -26,8 +27,8 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -84,11 +85,6 @@ var autoActions = []autoAction{
 		run:      runFirstBuddy,
 	},
 	{
-		TaskCode: "Model_chat_GLM5.2",
-		Desc:     "接受任务 → glm-5.2 真实对话一次 → 对齐模型上报",
-		run:      runModelChat,
-	},
-	{
 		TaskCode: "RichMeow_Chat",
 		Desc:     "桌面指纹事件链上报（已验证：纯 API 可点亮，三账号实测）",
 		run:      runRichMeow,
@@ -96,11 +92,6 @@ var autoActions = []autoAction{
 	{
 		TaskCode: "Buddy_App",
 		Desc:     "上报「进入 Buddy 应用」事件链（已验证：纯 API 可点亮）",
-		run:      runBuddyApp,
-	},
-	{
-		TaskCode: "Buddy_App_QQ",
-		Desc:     "上报「进入企鹅教师助手」事件链（已验证：纯 API 可点亮）",
 		run:      runBuddyApp,
 	},
 	{
@@ -122,11 +113,6 @@ var autoActions = []autoAction{
 		TaskCode: "playbook_prompt",
 		Desc:     "上报「灵感案例做同款发送 Prompt」事件组（已验证：三账号点亮）",
 		run:      runPlaybookPrompt,
-	},
-	{
-		TaskCode: "create_canvas",
-		Desc:     "上报「设计创意画布创建」事件组（已验证：三账号点亮，+300 分）",
-		run:      runCreateCanvas,
 	},
 	{
 		TaskCode: "expert_5",
@@ -177,12 +163,6 @@ var autoActions = []autoAction{
 		TaskCode: "expert_use_bowangwang",
 		Desc:     "直播电商教练召唤+使用链（专家页搜索口径；活动截止 2026-11-20，+50c+5e）",
 		run:      runExpertExperienceFor("expert_use_bowangwang"),
-	},
-	{
-		TaskCode: "black_cat",
-		Desc:     "夜猫子：23:00–08:00 窗口内 glm-5.2 对话补足（窗口外提示稍后再试）",
-		Attempt:  true,
-		run:      runBlackCat,
 	},
 	{
 		TaskCode: "Sequential_Tasks_1",
@@ -273,16 +253,107 @@ var mpTaskCodes = map[string]bool{
 	"Sequential_Tasks_5": true,
 	"Sequential_Tasks_6": true,
 	"Sequential_Tasks_7": true,
+	// 关注「腾讯 WorkBuddy」公众号满 24h（上游 growth 文档归 mp 专属，见
+	// upstream.ListTasksMP 注释）：进度由服务端计时发放，没有可上报的客户端动作，
+	// 只能等它自然达标后领奖；登记在此是为了 accept/claim 走 mp 口径（issue #243）。
+	"wb_wechat_oa_subscribe_task": true,
 }
 
 // isMPTaskCode 报告任务是否小程序口径专属（决定回读/接受/领奖走 mp 变体）。
 func isMPTaskCode(code string) bool { return mpTaskCodes[code] }
 
+// 上游软限流（429 soft_rate）重试预算：growth 域频控是分钟级窗口，而一轮全量任务
+// 要连打几十次 ListTasks/accept/claim——撞上一次就把整条链断在「查询任务失败」，
+// 用户只看到失败，实际等一会儿就能过去（任务动作都是幂等读/写）。
+// softRateRetries 是首次之外的重试次数；单次等待取上游 Retry-After（封顶
+// softRateGapMax，防一个头把后台作业拖住），没给就按 softRateGap 线性递增。
+var (
+	softRateRetries = 2
+	softRateGap     = 15 * time.Second
+	softRateGapMax  = 60 * time.Second
+)
+
+// isSoftRateErr 是否上游软限流（429）。只对这一类重试——其它错误等不来。
+func isSoftRateErr(err error) bool {
+	var ue *upstream.Error
+	return errors.As(err, &ue) && ue.Kind == upstream.ErrSoftRate
+}
+
+// softRateWait 本次重试前应等待的时长：上游 Retry-After 优先，缺省按次数递增并封顶。
+func softRateWait(err error, attempt int) time.Duration {
+	d := time.Duration(attempt) * softRateGap
+	var ue *upstream.Error
+	if errors.As(err, &ue) && ue.RetryAfter > d {
+		d = ue.RetryAfter
+	}
+	if d > softRateGapMax {
+		d = softRateGapMax
+	}
+	return d
+}
+
+// softRateGate 该账号距限流窗口结束还剩多久（0 = 未限流，过期自动清）。
+func (p *Panel) softRateGate(uid string) time.Duration {
+	p.softRateMu.Lock()
+	defer p.softRateMu.Unlock()
+	until, ok := p.softRateUntil[uid]
+	if !ok {
+		return 0
+	}
+	d := time.Until(until)
+	if d <= 0 {
+		delete(p.softRateUntil, uid)
+		return 0
+	}
+	return d
+}
+
+func (p *Panel) noteSoftRate(uid string, d time.Duration) {
+	p.softRateMu.Lock()
+	defer p.softRateMu.Unlock()
+	if p.softRateUntil == nil {
+		p.softRateUntil = make(map[string]time.Time)
+	}
+	p.softRateUntil[uid] = time.Now().Add(d)
+}
+
+// listTasksSoftRate 拉任务列表，软限流时按窗口等待重试（mp 走小程序口径）。
+// 冷却窗口内不重试直接快失败：此时上游还没放开，再打只会把窗口续得更长。
+func (p *Panel) listTasksSoftRate(a *auth.Auth, mp bool) ([]upstream.Task, error) {
+	if d := p.softRateGate(a.UID); d > 0 {
+		return nil, fmt.Errorf("上游限流（429），约 %s 后恢复，请稍后重跑该任务", d.Round(time.Second))
+	}
+	for attempt := 0; ; attempt++ {
+		var tasks []upstream.Task
+		var err error
+		if mp {
+			tasks, err = p.cfg.Upstream.ListTasksMP(a)
+		} else {
+			tasks, err = p.cfg.Upstream.ListTasks(a)
+		}
+		if err == nil {
+			return tasks, nil
+		}
+		if !isSoftRateErr(err) {
+			return nil, err
+		}
+		if attempt >= softRateRetries {
+			p.noteSoftRate(a.UID, softRateGapMax)
+			return nil, fmt.Errorf("上游限流（429），已重试 %d 次仍未恢复，约 %s 后再试：%w",
+				softRateRetries, softRateGapMax.Round(time.Second), err)
+		}
+		d := softRateWait(err, attempt+1)
+		log.Printf("autotask %s: 上游软限流，等 %s 后重试（第 %d/%d 次）",
+			logfmt.Label(a.UID, a.Nickname), d.Round(time.Second), attempt+1, softRateRetries)
+		time.Sleep(d)
+	}
+}
+
 // taskByCode 拉取任务列表并定位单个任务；未找到返回 nil（不视为错误）。
 // 双口径：mp 专属任务在默认列表查不到，自动回落 mp 列表（仅对已登记的 mp 码，
 // 未知码不多打一次上游）。
 func (p *Panel) taskByCode(a *auth.Auth, code string) (*upstream.Task, error) {
-	tasks, err := p.cfg.Upstream.ListTasks(a)
+	tasks, err := p.listTasksSoftRate(a, false)
 	if err != nil {
 		return nil, err
 	}
@@ -291,10 +362,11 @@ func (p *Panel) taskByCode(a *auth.Auth, code string) (*upstream.Task, error) {
 			return &tasks[i], nil
 		}
 	}
-	if isMPTaskCode(code) {
-		return p.taskByCodeMP(a, code)
-	}
-	return nil, nil
+	// 默认列表没找到就再按 mp 口径找一次：改版后常规任务也可能只在 mp 列表下发
+	// （issue #243 的 Library_read 就是这样），不回落会把存在的任务判成「该账号没有此任务」。
+	// 每次未命中多一次列表调用，只在未命中时发生（runAutoAll 的 have 快照已先挡掉不存在
+	// 的任务，那里不会走到这）。
+	return p.taskByCodeMP(a, code)
 }
 
 // claimPollAttempts / claimPollGap 达标回读的有界轮询参数。
@@ -335,7 +407,7 @@ func (p *Panel) taskByCodeWaiting(a *auth.Auth, code string) (*upstream.Task, er
 // taskByCodeMP 以小程序口径拉取任务列表并定位单个任务；未找到返回 nil。
 // 小程序限定任务（Sequential_Tasks_*）在默认口径列表不出现。
 func (p *Panel) taskByCodeMP(a *auth.Auth, code string) (*upstream.Task, error) {
-	tasks, err := p.cfg.Upstream.ListTasksMP(a)
+	tasks, err := p.listTasksSoftRate(a, true)
 	if err != nil {
 		return nil, err
 	}
@@ -790,6 +862,9 @@ func (p *Panel) executeAutoTask(a *auth.Auth, act *autoAction) (out autoTaskOutc
 	if a.IsGlobal() {
 		return autoTaskOutcome{Status: "error", Message: globalTaskWriteMessage}
 	}
+	if !a.SupportsPersonalGrowth() {
+		return autoTaskOutcome{Status: "skipped", Message: noPersonalTaskMessage}
+	}
 	if act == nil {
 		return autoTaskOutcome{Status: "skipped", Message: "未配置该任务的自动动作"}
 	}
@@ -829,6 +904,14 @@ func (p *Panel) executeAutoTask(a *auth.Auth, act *autoAction) (out autoTaskOutc
 		return out
 	}
 	message, err := act.run(p, a)
+	// 软限流（429）时动作根本没被执行，等窗口过去重发一次；任务动作幂等，重发不加重。
+	if err != nil && isSoftRateErr(err) {
+		d := softRateWait(err, 1)
+		log.Printf("autotask %s: 动作 %s 撞上游软限流，等 %s 后重试一次",
+			logfmt.Label(a.UID, a.Nickname), act.TaskCode, d.Round(time.Second))
+		time.Sleep(d)
+		message, err = act.run(p, a)
+	}
 	out.ActionRun = true
 	if err != nil {
 		out.Status = "error"
@@ -960,41 +1043,6 @@ func runFirstBuddy(p *Panel, a *auth.Auth) (string, error) {
 	return "已领取 Buddy（+300 分 +8 能量）", nil
 }
 
-// runModelChat 完成 Model_chat_GLM5.2：accept → 真实对话 → 对齐模型上报。
-func runModelChat(p *Panel, a *auth.Auth) (string, error) {
-	const code, modelID, modelName = "Model_chat_GLM5.2", "glm-5.2", "GLM-5.2"
-	// 1. accept（报名；失败不阻塞——行为事件才是判据）
-	if err := p.cfg.Upstream.AcceptTasks(a, []string{code}); err != nil {
-		log.Printf("panel: accept %s: %v（继续走行为链路）", code, err)
-	}
-	time.Sleep(reportGap)
-	// 2. 真实对话一次（判据的最直接证据）
-	body, _ := json.Marshal(map[string]any{
-		"model": modelID,
-		"messages": []map[string]any{
-			{"role": "user", "content": "hi，请回复一句话"},
-		},
-		"stream": true,
-	})
-	rc, status, respBody, err := p.cfg.Upstream.ChatStream(a, body, "", upstream.ChatMeta{})
-	if err != nil {
-		return "", fmt.Errorf("对话请求: %w", err)
-	}
-	if status >= 400 {
-		rc.Close()
-		return "", fmt.Errorf("对话失败 http=%d: %s", status, truncateStr(string(respBody), 160))
-	}
-	// 读干 SSE（网关对上游强制 flow：不读完会残留连接）
-	_, _ = io.Copy(io.Discard, io.LimitReader(rc, 1<<20))
-	rc.Close()
-	time.Sleep(reportGap)
-	// 3. 对齐模型的上报（触发进度）
-	if err := p.cfg.Upstream.ReportChatActivityModel(a, session.NewConversationID(), "", modelID, modelName); err != nil {
-		return "", fmt.Errorf("对话已完成，但进度上报失败: %w", err)
-	}
-	return "已完成 glm-5.2 对话并上报", nil
-}
-
 // runRichMeow 完成 RichMeow_Chat（桌面端对话1次）。
 // 2026-09-12 三账号实测验证：以桌面指纹（extName=workbuddy-desktop）向
 // copilot.tencent.com/v2/report 上报完整对话事件链（agent_task_created →
@@ -1046,27 +1094,6 @@ func runLibraryRead(p *Panel, a *auth.Auth) (string, error) {
 		return "", err
 	}
 	return "已上报资料库介绍阅读事件", nil
-}
-
-// runBlackCat 完成 black_cat（夜猫子，夜间 23:00–08:00 计数）。
-// 判据 = 夜间窗口内 glm-5.2 真实对话 + chat 事件上报（WorkBuddy-Daily 实测口径）。
-// 窗口外不做（提示等排程）；网关 blackcat_hours（默认 23 点）排程会自动补足。
-func runBlackCat(p *Panel, a *auth.Auth) (string, error) {
-	if !upstream.InNightWindow(time.Now()) {
-		return "当前不在 23:00–08:00 计数窗口，行为不计分；网关会在每日 23 点自动补足", nil
-	}
-	need, err := p.cfg.Upstream.BlackcatNeed(a)
-	if err != nil {
-		return "", err
-	}
-	if need <= 0 {
-		return "进度已达标，无需补足", nil
-	}
-	ok, err := p.cfg.Upstream.RunNightChats(a, int(need))
-	if err != nil {
-		return "", fmt.Errorf("完成 %d/%d 次后中断: %w", ok, need, err)
-	}
-	return fmt.Sprintf("已完成 %d 次夜间对话并上报", ok), nil
 }
 
 // runSkillFresh 完成 skill_1（尝鲜热门技能）。
@@ -1337,18 +1364,6 @@ func runPlaybookPrompt(p *Panel, a *auth.Auth) (string, error) {
 	return "已上报 playbook_cta_click + playbook_prompt_send", nil
 }
 
-// runCreateCanvas 完成 create_canvas（设计创意模式创建画布，+300 分）。
-// 判据是 wbx_design_canvas_task_create/open（Ardot create_design 工具完成遥测）。
-func runCreateCanvas(p *Panel, a *auth.Auth) (string, error) {
-	conv := session.NewConversationID()
-	req := session.NewMessageID()
-	events := upstream.DesktopDesignCanvasSequence(conv, req)
-	if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
-		return "", err
-	}
-	return "已上报 wbx_design_canvas_task_create/open", nil
-}
-
 // expertSummonGap 专家召唤链的间隔（真实使用节奏，v11 实测 8s 成功率 100%）。
 const expertSummonGap = 6 * time.Second
 
@@ -1447,14 +1462,41 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 	if a.IsGlobal() {
 		return []map[string]any{{"task_code": "(全部)", "status": "error", "message": globalTaskWriteMessage}}
 	}
+	// 兜底门控：企业版 / 静态 API Key 无个人成长体系。正常情况下作业入口已拒绝，
+	// 但直接调用 runAutoAll 的路径也必须不发起任何上游请求。
+	if !a.SupportsPersonalGrowth() {
+		return []map[string]any{{"task_code": "(全部)", "status": "skipped", "message": noPersonalTaskMessage}}
+	}
 	if ctx.Err() != nil {
 		return out
+	}
+
+	// have 本账号任务 code 全集，必须由默认 + mp 两份列表**合并**（去重）。上游任务中心
+	// 改版后 mp 口径已不再是默认口径的超集，只拿 mp 列表会把默认列表里的任务全判成
+	// 「该账号没有此任务」，一项都不做（issue #243 的 Library_read）。
+	// nil = 两份都没拿到 → 不筛选，全部照旧跑（宁可白跑也不能因为一次读失败把所有任务跳过）。
+	// done 同源：阶段 0 已确认「已领奖/已锁定/已完成」的 code，逐项阶段直接跳过，
+	// 不再让 executeAutoTask 每项重新拉一次列表（issue #149：17 个任务 24 次列表查询，
+	// 背靠背打出后撞 429）。只信「明确已完成」的判定，进度未知的照旧逐项回读。
+	var have, done map[string]bool
+	absorb := func(tasks []upstream.Task) {
+		if have == nil {
+			have = make(map[string]bool, len(tasks))
+			done = make(map[string]bool, len(tasks))
+		}
+		for _, t := range tasks {
+			have[t.TaskCode] = true
+			if t.Claimed || t.Locked {
+				done[t.TaskCode] = true
+			}
+		}
 	}
 
 	// 阶段 0：批量接受尚未接受的任务（失败不阻塞——行为事件才是进度唯一判据）。
 	emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受)"})
 	if ctx.Err() == nil {
 		if tasks, err := p.cfg.Upstream.ListTasks(a); err == nil && ctx.Err() == nil {
+			absorb(tasks)
 			codes := acceptPendingCodes(tasks)
 			if len(codes) > 0 && ctx.Err() == nil {
 				emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受)"})
@@ -1486,6 +1528,7 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 		emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受-mp)"})
 		if ctx.Err() == nil {
 			if mpTasks, err := p.cfg.Upstream.ListTasksMP(a); err == nil && ctx.Err() == nil {
+				absorb(mpTasks)
 				mpCodes := acceptPendingCodes(mpTasks)
 				if len(mpCodes) > 0 && ctx.Err() == nil {
 					emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受-mp)"})
@@ -1517,6 +1560,18 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 		if ctx.Err() != nil {
 			break
 		}
+		// 两个跳过条件共用一处输出：①本账号没有这个任务——上游下架或调走某任务后
+		// account 列表里消失、autoActions 还在，此前每轮为它白打一次上游调用（26 个
+		// 号 × 每个下架任务，还会撞软限流）；②阶段 0 快照已确认「已领奖 / 已锁定」
+		// ——不再每项重拉一次列表（issue #149：17 个任务 24 次列表查询），快照之后
+		// 的进度变化由下一轮补上（任务动作幂等，晚一轮无损失）。
+		// 这两类跳过都不打上游，所以不占 reportGap；节流留给真发请求的项。
+		if msg := autoSkipReason(act.TaskCode, have, done); msg != "" {
+			result := map[string]any{"task_code": act.TaskCode, "status": "skipped", "message": msg}
+			out = append(out, result)
+			emit(autoTaskRunEvent{Kind: "result", TaskCode: act.TaskCode, Result: result, Completed: true})
+			continue
+		}
 		emit(autoTaskRunEvent{Kind: "task_start", TaskCode: act.TaskCode})
 		if ctx.Err() != nil {
 			break
@@ -1525,13 +1580,26 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 		result := outcome.resultMap(&act)
 		out = append(out, result)
 		emit(autoTaskRunEvent{Kind: "result", TaskCode: act.TaskCode, Result: result, Completed: true})
-		if outcome.ActionRun {
-			if !waitForContext(ctx, reportGap) {
-				break
-			}
+		// 每项之间统一留 reportGap：原来只在「真的执行了动作」后等，跳过/查询类
+		// 结果背靠背连发（issue #149）。统一节流后一轮多花十几秒，换来不打 429。
+		if !waitForContext(ctx, reportGap) {
+			break
 		}
 	}
 	return out
+}
+
+// autoSkipReason 逐项执行前的快照判据：账号没有此任务 / 已完成或未解锁 → 跳过
+// 原因；空串 = 照旧执行。have 为 nil（列表没拿到）时不按「没有此任务」筛，一次
+// 读失败不该把所有任务跳过。
+func autoSkipReason(code string, have, done map[string]bool) string {
+	if have != nil && !have[code] {
+		return "该账号没有此任务"
+	}
+	if done[code] {
+		return "任务已完成或尚未解锁（快照）"
+	}
+	return ""
 }
 
 func waitForContext(ctx context.Context, d time.Duration) bool {

@@ -5,6 +5,7 @@ package scheduler
 import (
 	"context"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -99,7 +100,7 @@ func (s *Scheduler) RunTravelNowFor(uid string) bool {
 	return true
 }
 
-// travelOne 单账号单趟状态机：查有无猫 + 查状态 + 最多一个动作，不轮询不等待。
+// travelOne 单账号单趟状态机：查有无猫 → 查旅行状态 → 至多一个动作 + 幂等开盒。
 func (s *Scheduler) travelOne(a *auth.Auth) {
 	buddy, err := s.cfg.Upstream.BuddyInfo(a)
 	if err != nil {
@@ -110,6 +111,9 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 		s.travelAdopt(a)
 		return
 	}
+	// 盲盒必须等旅行真正闲置（idle）才开：上游开盒会覆盖尚未领取的旅行记录
+	// （signin.py run_growth §6 / issue #26）。旧实现把 openBlindBox 放在查 status
+	// 之前，traveling / arrived 的号也会开盒，可能把当趟到站礼物冲掉。
 	ts, err := s.cfg.Upstream.TravelStatus(a)
 	if err != nil {
 		log.Printf("WARN: travel %s: status: %v", logfmt.Label(a.UID, a.Nickname), err)
@@ -117,8 +121,13 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 	}
 	switch ts.State {
 	case travelStateArrived:
-		s.travelClaim(a, ts)
+		// 领奖成功即回到 idle：此刻开盒不会覆盖任何未领的旅行记录。
+		if s.travelClaim(a, ts) {
+			s.openBlindBox(a)
+		}
 	case travelStateIdle:
+		// 先开盒再派出：派出生效后本轮不再开盒（下一轮状态已是 traveling）。
+		s.openBlindBox(a)
 		s.travelDepart(a, ts)
 	case travelStateTraveling:
 		log.Printf("travel %s: skip (traveling record=%d)", logfmt.Label(a.UID, a.Nickname), ts.RecordID)
@@ -140,18 +149,20 @@ func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) {
 	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.Nickname), travelLocationID)
 }
 
-// travelClaim 到站领奖（必须带 record_id）。
-func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) {
+// travelClaim 到站领奖（必须带 record_id）。返回是否领取成功：只有成功才说明账号
+// 回到 idle，调用方据此决定能不能开盲盒（失败时开盒会覆盖这条未领记录）。
+func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) bool {
 	if ts.RecordID == 0 {
 		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.Nickname))
-		return
+		return false
 	}
 	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
 	if err != nil {
 		log.Printf("WARN: travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.Nickname), ts.RecordID, err)
-		return
+		return false
 	}
 	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.Nickname), ts.RecordID, reward)
+	return true
 }
 
 // travelAdopt 无猫时领养，链路：report → agreement → buddy/first。
@@ -187,6 +198,48 @@ func (s *Scheduler) travelAdopt(a *auth.Auth) {
 	default:
 		log.Printf("WARN: travel %s: adopt: %v", logfmt.Label(a.UID, a.Nickname), err)
 	}
+}
+
+// blindBoxMaxOpens 单轮最多开几个盲盒：一次扣 10 能量，一轮把存下的能量全花光
+// 既没必要也更容易撞风控；剩下的留给下一个旅行时点。
+const blindBoxMaxOpens = 5
+
+// openBlindBox 有能量就开盲盒（任务奖励发的 energy 到这里才第一次被消费）。
+//
+// 调用时机由 travelOne 决定，**只在确认 idle 时调用**：arrived 先领奖、领奖成功才开，
+// traveling 不开（上游开盒会覆盖未领取的旅行记录，signin.py §6 / issue #26）。
+// 能量由任务在 growth 时点（默认 11 点）结算，旅行时点是 9/21 点，配额每次现查不缓存。
+func (s *Scheduler) openBlindBox(a *auth.Auth) {
+	q, err := s.cfg.Upstream.BuddyQuota(a)
+	if err != nil {
+		log.Printf("WARN: blindbox %s: quota: %v", logfmt.Label(a.UID, a.Nickname), err)
+		return
+	}
+	if q == nil || q.Affordable <= 0 {
+		balance := 0
+		if q != nil {
+			balance = q.Balance
+		}
+		log.Printf("blindbox %s: skip (energy %d < 10)", logfmt.Label(a.UID, a.Nickname), balance)
+		return
+	}
+	n := q.Affordable
+	if n > blindBoxMaxOpens {
+		n = blindBoxMaxOpens
+	}
+	got := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		item, err := s.cfg.Upstream.BuddyOpen(a)
+		if err != nil {
+			log.Printf("WARN: blindbox %s: open %d/%d: %v", logfmt.Label(a.UID, a.Nickname), i+1, n, err)
+			break
+		}
+		got = append(got, item.String())
+	}
+	if len(got) == 0 {
+		return
+	}
+	log.Printf("blindbox %s: open %d/%d (%s)", logfmt.Label(a.UID, a.Nickname), len(got), n, strings.Join(got, "、"))
 }
 
 // adoptTriedToday 该账号当日是否已判定领养门槛未达。

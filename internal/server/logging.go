@@ -9,7 +9,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,11 @@ import (
 // 自由文本（浏览器动辄 150+ 字符，恶意客户端可以塞几 KB），落盘前必须截断，
 // 否则一条请求就能把归档行撑大。截断只影响展示，不影响请求处理。
 const maxUserAgentLen = 200
+
+// maxConversationKeyLen 归档里保留的会话键字节上限。键可能是客户端自由文本
+// （prompt_cache_key），不截断会让一条请求撑大归档行；截断只影响归集粒度，
+// 不影响请求处理。按字节切必须走 logfmt.Truncate，否则中文键会被切成乱码。
+const maxConversationKeyLen = 128
 
 // chatSeq 进程级请求序号。
 var chatSeq atomic.Int64
@@ -48,6 +55,7 @@ type chatStat struct {
 	mode  string // "stream" | "sync"
 	uid   string // 完整 uid，展示时只取前 8 位
 	nick  string // 账号昵称（随选号同步），流水行经 logfmt.Label 拼成 "昵称(uid8)"
+	realm string // 选中账号所在域（cn / global），写入归档事件供面板区分同名模型
 	ttfb  time.Duration
 	toks  int // <0 表示 usage 缺失 → 显示 "-"
 	// think：本次 completion_tokens 里有多少是思考 token（上游把思考算进 completion）。
@@ -67,6 +75,8 @@ type chatStat struct {
 	cacheMiss        int
 	hasCache         bool
 	budget           *dailyBudget
+
+	finishReason string
 
 	// 调用来源（客户端 IP / User-Agent）。空 = 未采集（logging.request_client_info
 	// 关闭，或非 chat 路径），展示层一律以 "-" 兜底。
@@ -88,6 +98,15 @@ type chatStat struct {
 	// 无法判断是客户端根本没发出去，还是被网关按模型档位表降级了。
 	effort    string
 	effortReq string
+
+	// modelEff 模型降级（pool.model_fallback）后**实际使用**的模型（与 effort/effortReq
+	// 同一哲学：请求值与实际生效值分开记录，未降级时为空）。
+	modelEff string
+
+	// convKey/convSource 对话级积分归集的键与来源，由 chatCompletions 在轮转循环外
+	// 算一次（见 handler.go 的 chatMeta 构造处）；这里只负责带到归档事件。
+	convKey    string
+	convSource string
 
 	logged bool
 }
@@ -115,9 +134,12 @@ func (s *chatStat) done() {
 	logChatRowFull(s.ttfb, total, s.model, s.mode, s.uid, s.nick, s.status, s.toks,
 		s.think, s.cacheHit, s.cacheMiss, s.hasCache,
 		s.requestID, s.outcome, s.attempts, s.credit, s.hasCredit,
-		s.clientIP, s.userAgent, s.prep, s.do, s.effort, s.effortReq)
+		s.clientIP, s.userAgent, s.prep, s.do, s.effort, s.effortReq, s.modelEff)
 	s.budget.add(s.credit, s.hasCredit)
 	s.budget.observeCache(int64(s.cacheHit), int64(s.cacheMiss), s.hasCache)
+	// 上游劣化滑窗采样（见 upstreamhealth.go）：收口处唯一能同时拿到 status /
+	// outcome / TTFB 的地方。纯观测，不改路径。
+	chatUpHealth.record(s.status, s.outcome, s.ttfb)
 	noteProm(s, total)
 }
 
@@ -149,6 +171,16 @@ type chatStatsReader struct {
 	thinkTokens int
 	hasThink    bool
 	errorFrame  bool
+	// errorPayload 本流第一个 error 帧的原文（含上游原始 error 对象）。只为
+	// 「已产出内容后罚号」留存：流式路径没法换号（字节已发），但账号该冷却的
+	// 还得冷却，分类要 payload（流内顶层 {code,msg} 帧的码不在 message 里）。
+	errorPayload string
+	// 上游 usage.quota（#305）：该 (账号, 模型) 24h 免费窗口的已用百分比与重置时刻。
+	// 只在免费/促销档模型上下发，付费档没有该对象。
+	quotaModel   string
+	quotaPercent int
+	quotaReset   time.Time
+	hasQuota     bool
 	// issue #44 观测：本流是否出现过非空 delta.tool_calls、最后一个非空 finish_reason。
 	// 两者组合用于识别「声明了 tools 却拿到 stop + 零 tool_calls」的静默回合。
 	sawToolCalls bool
@@ -176,6 +208,14 @@ func (s *chatStatsReader) SawToolCalls() bool { return s.sawToolCalls }
 
 // FinishReason 本流最后一个非空 finish_reason；上游没给过则为空串。
 func (s *chatStatsReader) FinishReason() string { return s.finishReason }
+
+// Quota 返回末帧 usage.quota（该账号该模型的 24h 窗口已用百分比与重置时刻）。
+//
+// percent 的口径是**已用**：新开的窗口实测为 0 而不是 100。reset_at 是字符串形式的
+// unix 秒（上游两种写法都见过，数字也接）。
+func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time, ok bool) {
+	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
+}
 
 // Credit 返回末帧 usage.credit（本次真实扣费积分）与是否缺失。
 func (s *chatStatsReader) Credit() (float64, bool) { return s.credit, s.hasCredit }
@@ -256,6 +296,11 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			Credit                json.RawMessage `json:"credit"`
 			PromptCacheHitTokens  *int            `json:"prompt_cache_hit_tokens"`
 			PromptCacheMissTokens *int            `json:"prompt_cache_miss_tokens"`
+			Quota                 *struct {
+				Model   string          `json:"model"`
+				Percent int             `json:"percent"`
+				ResetAt json.RawMessage `json:"reset_at"`
+			} `json:"quota"`
 		} `json:"usage"`
 	}
 	if json.Unmarshal([]byte(payload), &chunk) != nil {
@@ -263,6 +308,9 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	if len(chunk.Error) > 0 {
 		s.errorFrame = true
+		if s.errorPayload == "" {
+			s.errorPayload = payload
+		}
 	}
 	for _, c := range chunk.Choices {
 		// 上游每帧都带 "tool_calls":[]（空数组），所以判据是长度而不是字段存在。
@@ -332,10 +380,42 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.hasCacheMiss = true
 		s.cacheMiss = *chunk.Usage.PromptCacheMissTokens
 	}
+	// usage.quota 只在免费/促销档模型上下发（#305）；reset_at 见过字符串与数字两种。
+	if q := chunk.Usage.Quota; q != nil && q.Percent >= 0 {
+		if resetAt, ok := unixSeconds(q.ResetAt); ok {
+			s.hasQuota = true
+			s.quotaModel = q.Model
+			s.quotaPercent = q.Percent
+			s.quotaReset = resetAt
+		}
+	}
+}
+
+// unixSeconds 解析上游的秒级时间戳（字符串或数字），失败返回零值。
+func unixSeconds(raw json.RawMessage) (time.Time, bool) {
+	var n int64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		var str string
+		if json.Unmarshal(raw, &str) != nil {
+			return time.Time{}, false
+		}
+		v, err2 := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+		if err2 != nil {
+			return time.Time{}, false
+		}
+		n = v
+	}
+	if n <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(n, 0), true
 }
 
 // SawErrorFrame 报告流中是否透传过 SSE error 帧。
 func (s *chatStatsReader) SawErrorFrame() bool { return s.errorFrame }
+
+// ErrorFramePayload 本流第一个 error 帧的原文（无 error 帧时为空串）。
+func (s *chatStatsReader) ErrorFramePayload() string { return s.errorPayload }
 
 // Read 返回原始数据，同时解析统计 TTFB/token。
 func (s *chatStatsReader) Read(p []byte) (int, error) {
@@ -465,6 +545,9 @@ type requestTrace struct {
 	// 调用来源，进入 handler 时一次性采集（见 ServeHTTP / captureClientInfo）。
 	clientIP  string
 	userAgent string
+	// context 本轮会话上下文（见 archiveContext），由 logging.request_archive_context
+	// 决定是否填充；关掉时保持 nil，事件里不出现该字段。
+	context json.RawMessage
 }
 
 // captureClientInfo 采集调用来源（客户端 IP + 截断后的 UA）。开关关闭时保持空串：
@@ -477,24 +560,112 @@ func (t *requestTrace) captureClientInfo(r *http.Request) {
 	t.userAgent = logfmt.Truncate(r.UserAgent(), maxUserAgentLen)
 }
 
+// contextMaxBytes 单个事件的上下文上限。内存只留 100 条事件，16KB × 100 = 1.6MB
+// 封顶；归档里也是同一份（超长上下文按「丢最旧的轮次」收敛，不截成半个 JSON）。
+const contextMaxBytes = 16 << 10
+
+// archiveContext 从入站请求体里抽出会话上下文（system + messages，或出图/embedding
+// 的 prompt），供面板「请求事件日志」展开查看。开关关闭时调用方不调用本函数。
+//
+// 只取这三段：tools / 采样参数 / 传输字段与「上下文」无关，体积还可能吃掉整个预算。
+// 超限时丢最旧的消息，仍超就把最后一条的 content 截断——保持输出始终是合法 JSON，
+// 面板按结构渲染而不是按截断的文本渲染。
+func archiveContext(body []byte) json.RawMessage {
+	var in struct {
+		System   any   `json:"system"`
+		Messages []any `json:"messages"`
+		Prompt   any   `json:"prompt"`
+	}
+	if json.Unmarshal(body, &in) != nil {
+		return nil
+	}
+	out := map[string]any{}
+	if in.System != nil {
+		out["system"] = in.System
+	}
+	if in.Prompt != nil {
+		out["prompt"] = in.Prompt
+	}
+	for len(in.Messages) > 0 {
+		out["messages"] = in.Messages
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil
+		}
+		if len(b) <= contextMaxBytes {
+			return b
+		}
+		if len(in.Messages) > 1 {
+			in.Messages = in.Messages[1:] // 丢最旧一轮，保留最近对话
+			continue
+		}
+		// 单条就超预算（贴了一大段代码）：把 content 截成串。非字符串（多模态块数组）
+		// 不再拆——整条返回，超出的由上游 context 上限决定，不在这里改结构。
+		if msg, ok := in.Messages[0].(map[string]any); ok {
+			if s, ok := msg["content"].(string); ok {
+				msg["content"] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
+				if b, err := json.Marshal(out); err == nil {
+					return b
+				}
+			}
+		}
+		break
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil
+	}
+	// 没有 messages、只有超长 system / prompt（大段 system 提示词）时上面那条收敛路径
+	// 不触发，这里兜一次，否则单个事件能撑到几 MB 进归档。
+	if len(b) > contextMaxBytes {
+		for _, k := range []string{"system", "prompt"} {
+			if s, ok := out[k].(string); ok {
+				out[k] = logfmt.Truncate(s, contextMaxBytes/2) + "…（超长已截断）"
+			}
+		}
+		if b, err = json.Marshal(out); err != nil {
+			return nil
+		}
+	}
+	return b
+}
+
+// requestClientIP 提取入站请求的客户端 IP，供日志展示与入站黑名单判定共用。
+//
+// 代理头只在**直连对端是回环/私网**时才采信：常规部署的反代与网关同机（Caddy
+// 127.0.0.1）或同私网（Docker 桥接），此时 TCP 对端恒为反代、X-Forwarded-For 才是
+// 真实客户端。反过来，端口若被直连暴露，XFF 完全由对端自己填——无条件采信等于让
+// 黑名单可以被一行 header 绕过，也能让攻击者把任意 IP 塞进判定里栽赃。
+// shortcut: 公网另一端的反代（跨机 nginx/CDN 直连网关端口）会只看到反代地址，
+// 那种部署要把网关端口收回内网。
+func requestClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		// 不带端口的 RemoteAddr（httptest 常见）原样当作 IP。
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil && (ip.IsLoopback() || ip.IsPrivate()) {
+		if fwd := upstream.ExtractClientIP(r); fwd != "" {
+			return fwd
+		}
+	}
+	return host
+}
+
 // clientIPForLog 提取用于日志展示的客户端 IP。
 //
 // 与 upstream.ExtractClientIP 的差别：后者只认代理头（X-Forwarded-For 首段 →
 // X-Real-IP），因为它的用途是把客户端 IP **透传给上游**，回落到网关自身地址会
 // 污染上游风控判据；日志场景相反——直连（无反代）时 RemoteAddr 就是唯一线索，
-// 必须回落，否则面板里所有来源都显示 "-"。代理头优先保证反代后拿到真实客户端。
+// 必须回落，否则面板里所有来源都显示 "-"。
 func clientIPForLog(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if ip := upstream.ExtractClientIP(r); ip != "" {
-		return ip
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err != nil {
-		return strings.TrimSpace(r.RemoteAddr)
-	}
-	return host
+	return requestClientIP(r)
 }
 
 // dashIfEmpty 空串统一显示 "-"（来源字段未采集时不留空白列）。
@@ -529,7 +700,12 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		s := t.stat
 		e.Account = logfmt.Label(s.uid, s.nick)
 		e.Model = s.model
+		e.ModelEff = s.modelEff
+		e.Realm = s.realm
+		e.ConversationKey = logfmt.Truncate(s.convKey, maxConversationKeyLen)
+		e.ConversationSource = s.convSource
 		e.Outcome = s.outcome
+		e.FinishReason = s.finishReason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens
@@ -542,6 +718,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.CacheMissTokens = int64(s.cacheMiss)
 		e.Mode = s.mode
 		e.ReasoningEffort = s.effort
+		e.ReasoningEffortRequested = s.effortReq
 		if s.think >= 0 {
 			e.ReasoningTokens = int64(s.think)
 		}
@@ -550,6 +727,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 	}
 	e.ClientIP = t.clientIP
 	e.UserAgent = t.userAgent
+	e.Context = t.context
 	e.ExecutorType = deriveExecutorType(t.userAgent)
 	if e.Outcome == "" {
 		if status >= 200 && status < 300 {
@@ -616,7 +794,7 @@ const (
 //
 // logChatRow 旧形态（带缓存命中率、无请求 ID）；新代码请用 logChatRowFull。
 func logChatRow(ttfb, total time.Duration, model, mode, uid, nick string, status int, toks int, cacheHit, cacheMiss int, hasCache bool) {
-	logChatRowFull(ttfb, total, model, mode, uid, nick, status, toks, -1, cacheHit, cacheMiss, hasCache, "", "", 0, 0, false, "", "", 0, 0, "", "")
+	logChatRowFull(ttfb, total, model, mode, uid, nick, status, toks, -1, cacheHit, cacheMiss, hasCache, "", "", 0, 0, false, "", "", 0, 0, "", "", "")
 }
 
 // logChatRowEx 带请求 ID、结果、重试、积分与调用来源字段的扩展形态；缓存列不传
@@ -625,23 +803,31 @@ func logChatRowEx(ttfb, total time.Duration, model, mode, uid, nick string, stat
 	requestID, outcome string, attempts int, credit float64, hasCredit bool,
 	clientIP, userAgent string) {
 	logChatRowFull(ttfb, total, model, mode, uid, nick, status, toks, -1, 0, 0, false,
-		requestID, outcome, attempts, credit, hasCredit, clientIP, userAgent, 0, 0, "", "")
+		requestID, outcome, attempts, credit, hasCredit, clientIP, userAgent, 0, 0, "", "", "")
 }
 
 // logChatRowFull 是本文件唯一的行输出点：宽表字段 + 缓存列 + 可选请求 ID/结果/重试/积分尾段 + 调用来源段。
 //
 // effort 为生效档位、effortReq 为客户端原始档位（见 chatStat 字段注释）：
 // 两者相同只报 effort=；不同报 effort=max->high（客户端要什么、实际发出去什么
-// 一眼可见）；客户端未携带则两个都不报。
+// 一眼可见）；客户端关思考（off/none/disabled）时生效值被清空，报客户端原值
+// effort=off；连档位都没带时报 effort=-。
 func logChatRowFull(ttfb, total time.Duration, model, mode, uid, nick string, status int, toks int,
 	think int, cacheHit, cacheMiss int, hasCache bool,
 	requestID, outcome string, attempts int, credit float64, hasCredit bool,
-	clientIP, userAgent string, prep, do time.Duration, effort, effortReq string) {
+	clientIP, userAgent string, prep, do time.Duration, effort, effortReq, modelEff string) {
 	if !chatLogEnabled {
 		return
 	}
 	seq := chatSeq.Add(1)
-	model = logfmt.Pad(logfmt.Truncate(model, chatModelWidth), chatModelWidth)
+	// 降级（model_eff 非空且与请求模型不同）时显示成 requested->effective——与 effort
+	// 的双值口径一致：一个字段两处取值对不上时，才需要把两端都摊开给人看。未降级保持
+	// 旧宽度。带箭头时允许超宽（同账号列：宁可该行变宽，不丢可辨性）。
+	if modelEff != "" && modelEff != model {
+		model = model + "->" + modelEff // 带箭头时允许超宽，不再截断补齐
+	} else {
+		model = logfmt.Pad(logfmt.Truncate(model, chatModelWidth), chatModelWidth)
+	}
 	// 账号标签只补不截：超宽时宁可让该行变宽，也不丢昵称信息（昵称是排查的主线索）。
 	acct := logfmt.Pad(logfmt.Label(uid, nick), chatAcctWidth)
 	tokField := "-"
@@ -676,16 +862,23 @@ func logChatRowFull(ttfb, total time.Duration, model, mode, uid, nick string, st
 	if do > 0 || prep > 0 {
 		split = fmt.Sprintf(" prep=%dms do=%dms", prep.Milliseconds(), do.Milliseconds())
 	}
-	// 思考档位（见 upstream.normalizeReasoningEffort）：只在客户端携带过该字段时输出，
-	// 让"我要 medium 实际发出去的却是 low"这类静默改写当场可见。
-	// 被降级时显示 requested->effective（issue #43：只报生效值会让读者误以为
-	// 客户端根本没发 max，实际是模型档位表里没有这一档）。
-	if effort != "" {
-		if effortReq != "" && !strings.EqualFold(effortReq, effort) {
-			split += " effort=" + effortReq + "->" + effort
-		} else {
-			split += " effort=" + effort
-		}
+	// 思考档位（见 upstream.normalizeReasoningEffort）：每一行都给出，便于对照
+	// 「客户端要什么 / 网关实际发什么 / 根本没档位」三类情况：
+	//   - 降级：effort=max->high（issue #43：只报生效值会被读成客户端没发 max）
+	//   - 客户端关思考（off/none/disabled）：生效档位会被清空，显示客户端原值 effort=off
+	//   - 客户端没带、网关补齐了默认档：effort=- ->max（"-" 是客户端侧；别读成降级）
+	//   - 完全没档位：effort=-（网关关闭策略或模型不支持档位时就是这一种）
+	switch {
+	case effort != "" && effortReq != "" && !strings.EqualFold(effortReq, effort):
+		split += " effort=" + effortReq + "->" + effort
+	case effort != "" && effortReq != "":
+		split += " effort=" + effort
+	case effort != "":
+		split += " effort=- ->" + effort
+	case effortReq != "":
+		split += " effort=" + effortReq
+	default:
+		split += " effort=-"
 	}
 	extra := ""
 	if requestID != "" {

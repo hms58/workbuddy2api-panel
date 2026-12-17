@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/livecfg"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -153,6 +156,45 @@ func TestMessagesWebSearchToolRuns(t *testing.T) {
 	if strings.Contains(body, `"type":"tool_use"`) {
 		t.Fatalf("服务端工具被当成客户端工具下发: %s", body)
 	}
+	// 每个结果项都得是**协议完整**的 web_search_result（缺字段=客户端解析整块失败）
+	assertWebSearchResultFields(t, res)
+}
+
+// assertWebSearchResultFields 校验结果块里每一项都带齐官方要求的字段。
+// 回归位：encrypted_content 曾漏发，官方 SDK 的 WebSearchResultBlock 把它定为
+// 必填 string，客户端解析阶段直接判非法 → WebSearch 整次调用报
+// "Model request failed."。page_age 在客户端 schema 里是 nullish（可选可空），
+// 所以只断言「若在，必须是 string 或 null」，不要求必须出现。
+func assertWebSearchResultFields(t *testing.T, res map[string]any) {
+	t.Helper()
+	items, ok := res["content"].([]any)
+	if !ok || len(items) == 0 {
+		t.Fatalf("结果块没有 content 数组: %v", res)
+	}
+	for i, it := range items {
+		m, ok := it.(map[string]any)
+		if !ok {
+			t.Fatalf("第 %d 项不是对象: %v", i, it)
+		}
+		if asString(m["type"]) != "web_search_result" {
+			t.Fatalf("第 %d 项 type=%v", i, m["type"])
+		}
+		if asString(m["url"]) == "" || asString(m["title"]) == "" {
+			t.Fatalf("第 %d 项缺 url/title: %v", i, m)
+		}
+		// encrypted_content 是必填 string（官方 SDK 类型无 ?），空串合法但键不能省。
+		if v, ok := m["encrypted_content"]; !ok {
+			t.Fatalf("第 %d 项缺 encrypted_content（官方 schema 必填，缺了客户端解析整块失败）: %v", i, m)
+		} else if _, ok := v.(string); !ok {
+			t.Fatalf("第 %d 项 encrypted_content 不是 string: %#v", i, v)
+		}
+		// page_age 可空：键可省；若在，值只能是 string 或 null。
+		if v, ok := m["page_age"]; ok && v != nil {
+			if _, ok := v.(string); !ok {
+				t.Fatalf("第 %d 项 page_age 既不是 string 也不是 null: %#v", i, v)
+			}
+		}
+	}
 }
 
 // sseBlocks 解析 Anthropic SSE 里的 content_block_start 块与全文（顺序即下标顺序）。
@@ -206,6 +248,7 @@ func TestMessagesWebSearchBlocksNonStream(t *testing.T) {
 	if asString(msg.Content[2]["type"]) != "text" {
 		t.Fatalf("正文块位置不符: %v", msg.Content[2])
 	}
+	assertWebSearchResultFields(t, msg.Content[1])
 }
 
 // TestMessagesWithoutWebSearchToolSkipsProbe 没声明服务端工具时零额外开销：
@@ -274,8 +317,21 @@ func TestAnthropicToolsServerToolRouting(t *testing.T) {
 	}
 }
 
+// decodeJSON 解析假上游记下的请求体（string(b) 已经把字节献成 string，gzip 流保真）。
+//
+// 出站 chat body 超 gzipMinChatBody 就会带 Content-Encoding: gzip —— 这是产线的正常
+// 形态（真机 CN 的 chat body 本来就是压的，见 client.go 的注释与 official_chat_head.txt），
+// 长度随 message 数量涨落，测试不能假定某一轮一定是明文。这里统一先试 gunzip。
 func decodeJSON(s string, v any) error {
-	return json.Unmarshal([]byte(s), v)
+	raw := []byte(s)
+	if len(raw) > 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		if zr, err := gzip.NewReader(bytes.NewReader(raw)); err == nil {
+			if plain, err := io.ReadAll(zr); err == nil {
+				raw = plain
+			}
+		}
+	}
+	return json.Unmarshal(raw, v)
 }
 
 func bodyHasTool(obj map[string]any, name string) bool {
@@ -349,22 +405,50 @@ func TestResponsesWithoutHostedSearchSkipsProbe(t *testing.T) {
 	}
 }
 
-// TestSplitHostedSearch 只摘托管检索（无 name 的 web_search*），其余原样留下。
-func TestSplitHostedSearch(t *testing.T) {
-	kept, srv := splitHostedSearch([]any{
+// TestHostedWebSearchSwitchOffSkipsProbe features.hosted_web_search_enabled=false：
+// 客户端照旧声明托管 web_search，网关也不探测/不检索，直接一趟上游（issue #396）。
+func TestHostedWebSearchSwitchOffSkipsProbe(t *testing.T) {
+	for _, tc := range []struct{ name, path, body string }{
+		{"responses", "/v1/responses",
+			`{"model":"glm-5.2","stream":true,"input":"hi","tools":[{"type":"web_search"}]}`},
+		{"messages", "/v1/messages",
+			messagesBodyWithTools(`{"type":"web_search_20250305","name":"web_search"}`)},
+	} {
+		f := &searchToolFake{}
+		p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
+		h := NewHandler(Config{Pool: p, Upstream: f.client(),
+			Live: livecfg.New(livecfg.Snapshot{WebSearchOff: true})})
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+		if rec.Code != 200 {
+			t.Fatalf("%s: code=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if f.chatCalls != 1 || len(f.searchQ) != 0 {
+			t.Fatalf("%s: 关了托管搜索仍探测: chatCalls=%d searchQ=%v", tc.name, f.chatCalls, f.searchQ)
+		}
+	}
+}
+
+// TestSplitHostedTools 只摘托管工具（无 name 的 web_search* / image_generation*），其余原样留下。
+func TestSplitHostedTools(t *testing.T) {
+	kept, srv, imageTool := splitHostedTools([]any{
 		map[string]any{"type": "web_search"},
 		map[string]any{"type": "web_search_preview", "max_uses": float64(2)},
 		map[string]any{"type": "web_search", "name": "web_search"}, // 带 name：客户端自己的函数工具
+		map[string]any{"type": "image_generation"},
 		map[string]any{"type": "code_interpreter"},
 		map[string]any{"type": "function", "name": "f"},
 	})
+	if !imageTool {
+		t.Fatal("声明了 image_generation 却没被识别")
+	}
 	if len(srv) != 2 || srv[0].Name != webSearchToolName || srv[0].MaxUses != 0 || srv[1].MaxUses != 2 {
 		t.Fatalf("srv=%v", srv)
 	}
 	if len(kept) != 3 {
 		t.Fatalf("kept=%v", kept)
 	}
-	if _, srv2 := splitHostedSearch([]any{map[string]any{"type": "function", "name": "f"}}); len(srv2) != 0 {
+	if _, srv2, img2 := splitHostedTools([]any{map[string]any{"type": "function", "name": "f"}}); len(srv2) != 0 || img2 {
 		t.Fatal("普通 function 工具被误摘")
 	}
 }

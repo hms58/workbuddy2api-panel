@@ -6,7 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,9 +35,6 @@ func schedFor(cfg Config) *Scheduler {
 	}
 	if len(cfg.KeepaliveHours) == 0 {
 		cfg.KeepaliveDisabled = true
-	}
-	if len(cfg.BlackcatHours) == 0 {
-		cfg.BlackcatDisabled = true
 	}
 	if len(cfg.GrowthHours) == 0 {
 		cfg.GrowthDisabled = true
@@ -85,13 +85,13 @@ func TestEnabledSlotsSingleSourceOfTruth(t *testing.T) {
 	now := time.Date(2026, 10, 15, 10, 0, 0, 0, cst.Loc)
 	all := Config{
 		CheckinHours: []int{9}, TravelHours: []int{8}, ActivityHours: []int{7},
-		KeepaliveHours: []int{6}, BlackcatHours: []int{5}, GrowthHours: []int{4},
+		KeepaliveHours: []int{6}, GrowthHours: []int{4},
 	}
-	if got := New(all).enabledSlots(now); len(got) != 6 {
-		t.Fatalf("启用任务族应为 6 类，got %d: %v", len(got), got)
+	if got := New(all).enabledSlots(now); len(got) != 5 {
+		t.Fatalf("启用任务族应为 5 类，got %d: %v", len(got), got)
 	}
-	if got := New(all).missedToday(now); len(got) != 6 {
-		t.Fatalf("时点全过时 6 类都应补跑，got %v", got)
+	if got := New(all).missedToday(now); len(got) != 5 {
+		t.Fatalf("时点全过时 5 类都应补跑，got %v", got)
 	}
 }
 
@@ -118,7 +118,6 @@ func TestRunCatchesUpMissedSlots(t *testing.T) {
 	s := New(Config{
 		Pool: p, Upstream: up, CheckinHours: []int{past},
 		TravelDisabled: true, ActivityDisabled: true, KeepaliveDisabled: true,
-		BlackcatDisabled: true, GrowthDisabled: true,
 	})
 	old := wakeupGraceDelay
 	wakeupGraceDelay = 0 // 测试不等启动宽限
@@ -188,7 +187,6 @@ func TestNextWakeSameInstantFiresAll(t *testing.T) {
 		KeepaliveHours:   []int{22},
 		TravelDisabled:   true,
 		ActivityDisabled: true,
-		BlackcatDisabled: true,
 	})
 	at, kinds := s.nextWake(time.Date(2026, 9, 11, 21, 30, 0, 0, cst.Loc))
 	if want := time.Date(2026, 9, 11, 22, 0, 0, 0, cst.Loc); !at.Equal(want) {
@@ -250,7 +248,6 @@ func TestNextWakeBothDisabledNothingScheduled(t *testing.T) {
 		TravelDisabled:    true,
 		ActivityDisabled:  true,
 		KeepaliveDisabled: true,
-		BlackcatDisabled:  true,
 		GrowthDisabled:    true,
 		CheckinHours:      []int{9, 21},
 		KeepaliveHours:    []int{22},
@@ -719,8 +716,13 @@ func TestRunBalanceRefreshIncludesDisabledUpdatesCredits(t *testing.T) {
 
 	s.RunBalanceRefreshNow()
 	st, _ := p.Status("u2")
-	if st.Credits != 700 {
-		t.Errorf("禁用号 credits=%d want 700（余额刷新应覆盖禁用号）", st.Credits)
+	// 断言 CreditsRaw 而非 Credits：credits 是对外报告的「当前可用量」，禁用号必须为 0
+	// （否则面板积分总计把死钱算进可用额度）；但刷新本身必须落库，供轮换判断用。
+	if st.CreditsRaw != 700 {
+		t.Errorf("禁用号真实快照 credits_raw=%d want 700（余额刷新应覆盖禁用号）", st.CreditsRaw)
+	}
+	if st.Credits != 0 {
+		t.Errorf("禁用号对外 credits=%d want 0（快照不是可用量）", st.Credits)
 	}
 	if !st.Disabled {
 		t.Errorf("余额刷新不得解冻禁用号: %+v", st)
@@ -837,27 +839,6 @@ func TestPausedStillTravels(t *testing.T) {
 	}
 }
 
-// TestBlackcatEligibility 夜猫子只跑非禁用、非暂停的账号：RunNightChats 逐条发真实
-// glm-5.2 对话，是任务体系里唯一「整任务都是模型对话」的，与暂停号的「让位防风控」
-// 冲突。判据抽成纯函数后可在 23:00–08:00 窗口外直接测（RunBlackcatNow 有窗口前置判断）。
-func TestBlackcatEligibility(t *testing.T) {
-	cases := []struct {
-		name string
-		st   pool.Status
-		want bool
-	}{
-		{"正常账号", pool.Status{}, true},
-		{"暂停选号跳过", pool.Status{Paused: true}, false},
-		{"禁用跳过", pool.Status{Disabled: true}, false},
-		{"两者兼有", pool.Status{Disabled: true, Paused: true}, false},
-	}
-	for _, c := range cases {
-		if got := blackcatEligible(c.st); got != c.want {
-			t.Errorf("%s: blackcatEligible=%v want %v", c.name, got, c.want)
-		}
-	}
-}
-
 // TestMissedSlotsIsHostTimezoneIndependent 把 time.Local 换成 UTC 再跑一遍启动补跑
 // 断言：排程的小时数按 CST 解释，CI runner 在 UTC，用宿主时钟取「上一小时」时
 // UTC 16:00 之后那个时点在 CST 还是未来，补跑不触发（binaries #317 实测）。
@@ -867,4 +848,203 @@ func TestMissedSlotsIsHostTimezoneIndependent(t *testing.T) {
 	time.Local = time.UTC
 	defer func() { time.Local = old }()
 	TestRunCatchesUpMissedSlots(t)
+}
+
+// TestBalanceRefreshTieringAndManualBypass 后台轮次按分档挑号：最近服务过流量的
+// 号算活跃、一个周期就到期；其余算空闲、要 3 个周期才到期。面板手动全量刷新
+// （RunBalanceRefreshNow）不受分档影响——它要的是「立刻把全池刷一遍」。
+func TestBalanceRefreshTieringAndManualBypass(t *testing.T) {
+	// 判据：活跃号每周期到期，空闲号每 3 个周期到期。
+	s := New(Config{})
+	t0 := time.Now()
+	base := time.Minute
+	if !s.balanceDue("active", true, t0, base) {
+		t.Fatal("首见账号应立即到期（新号要先拿到第一份额度）")
+	}
+	if s.balanceDue("active", true, t0.Add(30*time.Second), base) {
+		t.Fatal("活跃号未到 1 个周期不应再刷")
+	}
+	if !s.balanceDue("active", true, t0.Add(base), base) {
+		t.Fatal("活跃号到 1 个周期应到期")
+	}
+	if !s.balanceDue("idle", false, t0, base) {
+		t.Fatal("首见空闲号也应立即到期")
+	}
+	if s.balanceDue("idle", false, t0.Add(2*base), base) {
+		t.Fatal("空闲号未到 3 个周期不应再刷")
+	}
+	if !s.balanceDue("idle", false, t0.Add(3*base), base) {
+		t.Fatal("空闲号到 3 个周期应到期")
+	}
+	// 活跃判定：最近成功出站在窗口内算活跃，零值（从没成功过）算空闲。
+	if !balanceAccountActive(pool.Status{LastSuccessTime: time.Now().Add(-time.Minute)}, time.Now()) {
+		t.Fatal("1 分钟前才成功过的号应为活跃档")
+	}
+	if balanceAccountActive(pool.Status{}, time.Now()) {
+		t.Fatal("从没成功过的号应为空闲档")
+	}
+
+	// 集成：手动全量刷新连刷两次，两个号都必须各被查两次（不看分档）。
+	var mu sync.Mutex
+	calls := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls[r.Header.Get("Authorization")]++
+		mu.Unlock()
+		w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500,"CycleCapacityUsed":0}]}}}}`))
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "active", AccessToken: "at-active", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{UID: "idle", AccessToken: "at-idle", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.NoteSuccess("active")
+
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s2 := New(Config{Pool: p, Upstream: up})
+	s2.SetBalanceInterval(time.Hour)
+	s2.RunBalanceRefreshNow()
+	s2.RunBalanceRefreshNow()
+
+	mu.Lock()
+	activeCalls, idleCalls := calls["Bearer at-active"], calls["Bearer at-idle"]
+	mu.Unlock()
+	if activeCalls != 2 || idleCalls != 2 {
+		t.Fatalf("手动全量两轮后 active=%d idle=%d，want 2/2", activeCalls, idleCalls)
+	}
+}
+
+// TestRunBalanceRefreshDueBacksOffRealmOn429 同一 realm 连续 2 轮余额查询全 429 后
+// 整域停刷 10 分钟：退避期内一次请求都不再发（上游已在限流，继续按分钟级刷只会
+// 延长封锁）。连击按轮计而不是按号计——一轮里 2 个号同时 429 只算 1 次。
+func TestRunBalanceRefreshDueBacksOffRealmOn429(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		http.Error(w, `{"code":1,"msg":"too many requests"}`, http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at1", RefreshToken: "rt", ExpiresAt: 9999999999})
+	p.Add(&auth.Auth{UID: "u2", AccessToken: "at2", RefreshToken: "rt", ExpiresAt: 9999999999})
+
+	up := &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}
+	s := New(Config{Pool: p, Upstream: up})
+	// 每轮都算到期：分档不是本用例的被测点，退避才是。
+	s.SetBalanceInterval(time.Nanosecond)
+
+	for i := 0; i < 3; i++ {
+		s.runBalanceRefreshDue()
+	}
+	if n := calls.Load(); n != 4 {
+		t.Fatalf("3 轮共 %d 次余额请求，want 4（前两轮各 2 个号，第三轮整域退避）", n)
+	}
+	a1 := p.AuthByUID("u1")
+	if until := s.balanceLimitUntil(a1.Realm(), time.Now()); until.IsZero() {
+		t.Fatalf("连续两轮 429 后 realm %s 应处于退避中", a1.Realm())
+	}
+}
+
+// ── 积分到期主动提醒 ──────────────────────────────────────────────────────
+
+// creditExpiryNow 固定「今天 09:30（CST）」：用例在凌晨跑也不会被 creditExpiryNotifyHour
+// 静默跳过（那会把断言变成假绿）。
+func creditExpiryNow() time.Time {
+	n := cst.Now()
+	return time.Date(n.Year(), n.Month(), n.Day(), 9, 30, 0, 0, cst.Loc)
+}
+
+// creditExpiryDay 今天 +add 天的 CST 日期串。
+func creditExpiryDay(now time.Time, add int) string {
+	return cst.Day(now.Add(time.Duration(add) * 24 * time.Hour))
+}
+
+// creditExpiryPool 造一个带到期批次的池：buckets 为 日期 → 剩余积分。
+func creditExpiryPool(t *testing.T, uid string, buckets map[string]int64) *pool.Pool {
+	t.Helper()
+	pl := pool.New("")
+	pl.Add(&auth.Auth{UID: uid, AccessToken: "at-" + uid, RefreshToken: "rt-" + uid,
+		ExpiresAt: time.Now().Add(24 * time.Hour).Unix()})
+	list := make([]pool.ExpiryBucket, 0, len(buckets))
+	for date, remain := range buckets {
+		list = append(list, pool.ExpiryBucket{Date: date, Remain: remain})
+	}
+	pl.SetCreditsSnapshot(uid, pool.CreditsSnapshot{Remain: 100, Total: 100, ExpiryBuckets: list})
+	return pl
+}
+
+// 变异判据：去掉 daysLeft > creditExpiryAdvanceDays 的判断 → 窗口外批次一起提醒，本用例红；
+// 去掉 m.LastDay == today → 同一天第二次也发，本用例红。
+func TestCreditExpiryReminderWindowAndSameDayDedupe(t *testing.T) {
+	now := creditExpiryNow()
+	pl := creditExpiryPool(t, "u1", map[string]int64{
+		creditExpiryDay(now, 2): 50, // 窗口内
+		creditExpiryDay(now, 5): 30, // 窗口外
+	})
+	var got []string
+	s := schedFor(Config{Pool: pl, Notifier: func(m string) { got = append(got, m) }})
+
+	if n := s.checkCreditExpiryReminders(now); n != 1 {
+		t.Fatalf("首轮提醒批次=%d，应只提醒窗口内的 1 个", n)
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "还剩 2 天") || !strings.Contains(got[0], "50 积分") {
+		t.Fatalf("通知内容不对：%v", got)
+	}
+	// 余额刷新是分钟级循环：同一天再进来一次不得重复发。
+	if n := s.checkCreditExpiryReminders(now.Add(2 * time.Hour)); n != 0 || len(got) != 1 {
+		t.Fatalf("同一天第二次提醒批次=%d 通知条数=%d，应为 0/1", n, len(got))
+	}
+}
+
+// 变异判据：去掉 m.Count >= creditExpiryMaxReminders → 会发 4 次，本用例红。
+func TestCreditExpiryReminderCapsAtThreePerBatch(t *testing.T) {
+	now := creditExpiryNow()
+	// 批次固定在 now+2：在 D-3…D 这四天各跑一轮，窗口内 + 不同日，只剩「最多 3 次」能拦。
+	pl := creditExpiryPool(t, "u1", map[string]int64{creditExpiryDay(now, 2): 10})
+	var sent int
+	s := schedFor(Config{Pool: pl, Notifier: func(string) { sent++ }})
+	for d := -1; d <= 2; d++ {
+		s.checkCreditExpiryReminders(now.Add(time.Duration(d) * 24 * time.Hour))
+	}
+	if sent != 3 {
+		t.Fatalf("通知条数=%d，同一批次最多 3 次，应为 3", sent)
+	}
+}
+
+// 变异判据：去掉 now.Hour() < creditExpiryNotifyHour 的时间闸 → 凌晨也推，本用例红。
+func TestCreditExpiryReminderWaitsUntilNine(t *testing.T) {
+	now := creditExpiryNow()
+	pl := creditExpiryPool(t, "u1", map[string]int64{creditExpiryDay(now, 1): 10})
+	var sent int
+	s := schedFor(Config{Pool: pl, Notifier: func(string) { sent++ }})
+
+	early := time.Date(now.Year(), now.Month(), now.Day(), 8, 59, 0, 0, cst.Loc)
+	if n := s.checkCreditExpiryReminders(early); n != 0 || sent != 0 {
+		t.Fatalf("09:00 前提醒批次=%d 通知条数=%d，应为 0/0", n, sent)
+	}
+	if n := s.checkCreditExpiryReminders(now); n != 1 || sent != 1 {
+		t.Fatalf("09:00 后提醒批次=%d 通知条数=%d，应为 1/1", n, sent)
+	}
+}
+
+// 记账落盘后重启不重发：这是 CreditReminderFile 存在的唯一理由（余额刷新分钟级，
+// 重启在白天就会在同一天再推一遍）。文件不在/坏掉时按空表处理，最多多提醒一次。
+func TestCreditExpiryReminderPersistsAcrossRestart(t *testing.T) {
+	now := creditExpiryNow()
+	file := filepath.Join(t.TempDir(), "credit-reminders.json")
+	pl := creditExpiryPool(t, "u1", map[string]int64{creditExpiryDay(now, 1): 10})
+
+	s := schedFor(Config{Pool: pl, CreditReminderFile: file})
+	if n := s.checkCreditExpiryReminders(now); n != 1 {
+		t.Fatalf("首轮提醒批次=%d，应为 1", n)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatalf("记账未落盘：%v", err)
+	}
+
+	s2 := schedFor(Config{Pool: pl, CreditReminderFile: file})
+	if n := s2.checkCreditExpiryReminders(now.Add(time.Hour)); n != 0 {
+		t.Fatalf("重启后同一天提醒批次=%d，应为 0（记账应已落盘）", n)
+	}
 }

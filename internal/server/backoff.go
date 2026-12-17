@@ -61,6 +61,45 @@ func backoffAfter(n int) time.Duration {
 	return jitterDur(d)
 }
 
+// egressBackoffBase 出口级瞬时失败的退避基数（借鉴 hub 的 wb_egress.py：秒级、
+// 1s 起、翻倍、封顶 15s、±25% 抖动）。
+//
+// 与 rotateBackoffBase 的区别是**记账对象**不同，不是同一件事换个数字：轮转退避
+// 是「换号前歇一下，让上游频控窗口滑过」；本阶梯是「这条出口连续失败 N 次，整条
+// 链路歇一下」——直连出口被本域全部账号共用，换号换不到别的链路。测试置 0 跳过
+// 真实等待（TestMain 已置）。
+var egressBackoffBase = 1 * time.Second
+
+const (
+	// egressBackoffCap 出口级退避封顶。
+	egressBackoffCap = 15 * time.Second
+	// egressGiveUpStreak 连续失败到这么多次就不再换号重试：链路已经证明是断的，
+	// 换号只是把同样的等待与失败重复一遍（同一出口）。4 次刚好走完 1s/2s/4s
+	// 三级阶梯——累计约 7 秒，对客户端是可忍的等待，对池子是「别把整池号一个个
+	// 拖进惩罚」的分界线。
+	egressGiveUpStreak = 4
+)
+
+// egressBackoff 出口连续失败 streak 次后应等待的时长：base·2^(streak-1) 封顶
+// egressBackoffCap，再施加 ±25% 抖动（与轮转退避同一 jitterDur，单一来源）。
+// base<=0（测试）恒 0。
+func egressBackoff(streak int, base time.Duration) time.Duration {
+	if base <= 0 || streak <= 0 {
+		return 0
+	}
+	d := base
+	for k := 1; k < streak && d < egressBackoffCap; k++ {
+		d *= 2
+		if d <= 0 {
+			return jitterDur(egressBackoffCap)
+		}
+	}
+	if d > egressBackoffCap {
+		d = egressBackoffCap
+	}
+	return jitterDur(d)
+}
+
 // busyWaitCap 「模型繁忙」（14003）全池被挡时，单个请求愿意等待的上限。
 // 超过它的冷却说明上游连续繁忙，等待只会让客户端干耗，直接 503 + Retry-After。
 // 测试置 0 关闭该路径（与 rotateBackoffBase 同口径）。
@@ -85,6 +124,25 @@ func busyWaitFor(blk pool.ModelBlockStatus, now time.Time, cap time.Duration) ti
 func isModelBusyReason(reason string) bool {
 	return upstream.IsModelBusy(reason) || strings.Contains(reason, "14003")
 }
+
+// waitForSlot 在「号都在途占满」时等一个空名额：轮询 slotPoll，上限 busyWaitCap
+// （与 14003 那个 busy-wait 共用同一预算，不引入新开关）。返回 false = 客户端断连。
+// 等到名额、或池况变成别的原因（冷却/停牌）都提前收手——由调用方重选一次定论。
+func waitForSlot(ctx context.Context, p *pool.Pool, model, realm string) bool {
+	deadline := time.Now().Add(busyWaitCap)
+	for time.Now().Before(deadline) {
+		if !sleepCtx(ctx, slotPoll) {
+			return false
+		}
+		if !p.SlotWaitForRealm(model, realm) {
+			return true
+		}
+	}
+	return true
+}
+
+// slotPoll 等在途名额的轮询间隔：名额是按请求收尾释放的，几十毫秒内必有一次，不必更密。
+const slotPoll = 50 * time.Millisecond
 
 // waitPast 等待到解封时刻：只在 d 之上加**正向**抖动（0 ~ +25%），绝不提前醒来。
 //

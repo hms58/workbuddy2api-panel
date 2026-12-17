@@ -23,31 +23,43 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
-// GlobalModelNames 国际版（global realm）历史静态名单（PLAN §7.2 附录 21 名）。
+// GlobalModelNames 国际版（global realm）历史静态名单（2026-10-29 WorkBuddy AI 5.9.3
+// 真机 /v3/config 实测 25 条，与 GlobalCatalogSource=v3-desktop 的目录逐条对齐）。
+//
 // 纯动态化后**不再作为模型目录的基底/兜底**：/v1/models 只透出上游实际下发的模型。
-// 保留仅作历史对照（global e2e 观测日志差集参照）。
+// 保留仅作历史对照（global e2e 观测日志差集参照）与「目录是否整体换了代」的肉眼基准。
+//
+// 上一版是 5.8.4 时期的 21 条，含 gpt-5.5 / gpt-5.4 / gpt-5.3-codex / gemini-3.5-flash /
+// glm-5.2 / kimi-k2.6 / hy4-preview-f 等已下架 id，且缺 gpt-6 系与 glm-5.3-flash、
+// kimi-k3.1-pro、grok-4.7、gemini-3.8-flash、minimax-m3.1-flash 等 5.9.3 新增——拿它做
+// 差集参照会得出一半假差异，故按实测刷新。
 var GlobalModelNames = []string{
 	"default-model",
 	"fast-model",
 	"balanced-model",
 	"primary-model",
+	"deepseek-v4.1-flash",
+	"deepseek-v4.1-flash-sg",
+	"glm-5.3",
+	"glm-5.3-flash",
 	"hy4-preview",
+	"hy3",
+	"kimi-k3",
+	"kimi-k3.1-pro",
+	"kimi-k3.1-pro-highspeed",
+	"minimax-m3.1-flash",
 	"gpt-5.6-sol",
 	"gpt-5.6-terra",
-	"deep-model",
-	"deepseek-v4.1-flash",
-	"gpt-6-astra",
-	"hy4-preview-f",
-	"hy3",
-	"glm-5.2",
 	"gpt-5.6-luna",
-	"gpt-5.5",
-	"gpt-5.4",
-	"gpt-5.3-codex",
-	"gemini-3.5-flash",
-	"glm-5.3",
-	"kimi-k3",
-	"kimi-k2.6",
+	"gpt-6-astra",
+	"gpt-6-sol",
+	"gpt-6-luna",
+	"gpt-6.1-sol",
+	"gemini-3.8-flash",
+	"grok-4.7",
+	// 媒体生成（tags 决定进 GenerationModels 而不是对话列表）
+	"hy-image-3.5",
+	"kling-video-v3",
 }
 
 // fetchGlobalModelsCache 探测结果缓存（语义参照 CN 侧 handler.dynamicModelsCache：1h TTL +
@@ -67,9 +79,9 @@ type fetchGlobalModelsCache struct {
 
 // 目录来源标识（fetchGlobalModelsCache.source）。
 const (
-	globalCatalogSourceDesktop    = "v3-desktop"   // 桌面端 UA 族权威目录（官方 picker 口径）
-	globalCatalogSourceUnion      = "v3-union"     // 桌面族探测失败的回落：IDE+CLI 并集
-	globalCatalogSourceEnterprise = "enterprise"   // v3 全失败，只剩企业端点（窄目录 + 旧倍率）
+	globalCatalogSourceDesktop    = "v3-desktop" // 桌面端 UA 族权威目录（官方 picker 口径）
+	globalCatalogSourceUnion      = "v3-union"   // 桌面族探测失败的回落：IDE+CLI 并集
+	globalCatalogSourceEnterprise = "enterprise" // v3 全失败，只剩企业端点（窄目录 + 旧倍率）
 )
 
 // GlobalCatalogSource 返回最近一次成功探测的目录来源（空 = 尚未探测）。
@@ -80,6 +92,19 @@ func (c *Client) GlobalCatalogSource() string {
 	c.globalModels.Lock()
 	defer c.globalModels.Unlock()
 	return c.globalModels.source
+}
+
+// GlobalModelsSnapshot 返回最近一次成功探测的 global 模型名列表（只读缓存，
+// 不触发上游探测；nil = 尚未探测/最近一次失败）。裸名域偏好（issue #320）用它做
+// 「global 目录里有没有这个模型」的否决：缓存命中零成本，冷缓存由调用方决定
+// 是否补一次探测。
+func (c *Client) GlobalModelsSnapshot() []string {
+	if c == nil {
+		return nil
+	}
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	return c.globalModels.names
 }
 
 // InvalidateGlobalModelsCache 清空 global 目录探测缓存（names/infos/成功与失败时间戳），
@@ -183,7 +208,10 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	seen := make(map[string]bool, len(names))
 	merged := make([]string, 0, len(names))
 	for _, id := range names {
-		if id == "" || seen[id] {
+		// 媒体/非对话条目不得进对话名单。企业端点窄表只给 id（没有 tags），
+		// nonChatModel 按 tags 判不出来；按已知媒体模型表兜底——否则已下架的
+		// gpt-image-2.5-sunburst 这类「目录还列着、实调 14401」的模型会漏进 /v1/models。
+		if !visibleChatModelID(id) || seen[id] {
 			continue
 		}
 		seen[id] = true
@@ -198,6 +226,14 @@ func (c *Client) fetchGlobalModelsOnce(a *auth.Auth) (names []string, infos []Mo
 	c.globalModels.source = source
 	c.globalModels.Unlock()
 	return merged, infos
+}
+
+// visibleChatModelID 报告 id 能否作为对话模型进 global 的 /v1/models 名单。
+// 企业端点窄表只有 id 没有 tags，nonChatModel 判不出来，按已知媒体模型表兜底：
+// 已下架/只在他域有路由的出图出视频模型不能混进对话名单（实测 14401/14407）。
+func visibleChatModelID(id string) bool {
+	id = strings.TrimSpace(id)
+	return id != "" && !nonChatModel(id, 0, nil) && !knownMediaModel(id)
 }
 
 // desktopProbeUA /v3/config 第三路（桌面端形态）探测用的 UA。
@@ -237,15 +273,34 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		ch := make(chan probeResult, 1)
 		go func() {
 			// chatBase 已按 realm 切 global base。
-			byID, perr := c.fetchV3ConfigModelMap(a, ua)
+			byID, pick, perr := c.fetchV3ConfigModelMap(a, ua)
 			if perr != nil {
 				ch <- probeResult{err: perr}
 				return
 			}
+			// 出图模型旁路留存（/v1/models 以 image_generation 标记列出），照旧不进对话列表。
+			// 必须在可见性过滤前做：媒体模型不在 agent 菜单里。
+			c.stashGenerationModels("global", sortedInfos(byID))
+			c.stashPaidVariants("global", pick, byID)
 			ids := make([]string, 0, len(byID))
 			outInfos := make([]ModelInfo, 0, len(byID))
-			// 出图模型旁路留存（/v1/models 以 image_generation 标记列出），照旧不进对话列表。
-			c.stashGenerationModels("global", sortedInfos(byID))
+			if vis := pick.ordered(byID); vis != nil {
+				// 客户端 picker 口径（见 clientpick.go）：哪一族 UA 探测，就按那一族
+				// 自己下发的 agents 名单裁剪——客户端用哪族 UA 就只显示那族的菜单项。
+				// INTL 实测：目录 25 条，菜单 22 条（去掉 paidId deepseek-v4.1-flash-sg
+				// 与 hy-image-3.5 / kling-video-v3 两个媒体模型）。
+				for _, id := range vis {
+					mi := byID[id]
+					if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
+						continue
+					}
+					ids = append(ids, id)
+					outInfos = append(outInfos, mi)
+				}
+				ch <- probeResult{names: ids, infos: outInfos}
+				return
+			}
+			// 口径缺失（上游无 agents）：照旧全量 + 排序，保持既有输出稳定语义。
 			for _, mi := range byID {
 				if nonChatModel(mi.ID, mi.MaxTokens, mi.Tags) {
 					continue
@@ -350,7 +405,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		// 这条路径就是 issue #216 的现场：企业端点只有 18 条旧目录，且 hy4-preview
 		// 的 credits 在那里是 x0.00（v3 是 x0.29）——来源必须能被面板看见，否则
 		// 用户只会看到「模型少了 11 个、倍率是 0」而不知道是降级。
-		log.Printf("WARN: [upstream] global models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
+		degradedWarnOnce("global-models/v3", "WARN: [upstream] global models: v3/config probe failed (degraded to enterprise endpoint): %v", v3.err)
 		names, infos, efforts, defaults = extractEfforts(enterprise.infos)
 		if len(names) == 0 {
 			names = enterprise.names
@@ -358,7 +413,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 		return names, infos, efforts, defaults, globalCatalogSourceEnterprise, nil
 	}
 	if enterprise.err != nil {
-		log.Printf("WARN: [upstream] global models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
+		degradedWarnOnce("global-models/enterprise", "WARN: [upstream] global models: enterprise endpoint failed (degraded to v3/config, catalog served normally): %v", enterprise.err)
 		names, infos, efforts, defaults = extractEfforts(v3.infos)
 		if len(names) == 0 {
 			names = v3.names
@@ -385,6 +440,28 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	defaults = mergeEffortDefaults(v3Defaults, entDefaults)
 	return names, infos, efforts, defaults, catalogSource, nil
 }
+
+// degradedWarnOnce 只在一路模型目录探测**首次**降级时打一行 WARN。
+//
+// 为什么需要（issue #283）：企业端点是永续 500，而 /v3/config 每次都接住，功能正常；
+// 每轮 warm model rates 都重打一行 WARN，4 天 49 次，把真故障淹掉。同状态后续静默。
+//
+// shortcut: 不区分「恢复后再失败」，进程重启前每种降级只报一次；逐次可见性靠
+// warm model rates 那行（每轮都写，ok / failed 都能看出来）。
+func degradedWarnOnce(key, format string, args ...any) {
+	degradedWarnMu.Lock()
+	defer degradedWarnMu.Unlock()
+	if degradedWarnSeen[key] {
+		return
+	}
+	degradedWarnSeen[key] = true
+	log.Printf(format, args...)
+}
+
+var (
+	degradedWarnMu   sync.Mutex
+	degradedWarnSeen = map[string]bool{}
+)
 
 // extractEfforts 从条目列表抽取 effort 能力桶（supportedEfforts 数组优先；
 // 缺数组但 defaultEffort 单档非空也入 defaults 桶）并顺带返回有序 names。
@@ -569,7 +646,7 @@ func (c *Client) globalModelsOnce(a *auth.Auth, path string) ([]string, []ModelI
 	c.CommonHeaders(req, a) // 共享请求头（Origin/Referer/UA），与 FetchModels 同款
 	// AccessToken 加锁快照（见 auth.AccessTokenValue：keepalive 刷新在 a.mu 内改写）。
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.do(req, a, false)
 	if err != nil {
 		return nil, nil, err
 	}

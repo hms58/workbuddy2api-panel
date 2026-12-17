@@ -34,11 +34,10 @@ import (
 // agentCLI 官方 chat 出站每条消息都带的 agent 段（两版实测均为 `cli`）。
 const agentCLI = "cli"
 
-// injectConversationFields 在已改写的出站 body 上补会话轮级字段。
+// injectConversationFields 在已改写的出站 body 上补会话轮级字段（字节入口）。
 //
-// convReqID 为本次出站的 X-Conversation-Request-ID（handler 在轮转循环外生成、
-// 循环内复用），空串时原样返回（不写空值）。body 不可解析时原样返回——
-// 与 prepareBody 的语义一致：坏 body 不做二次错误化。
+// 热路径不走这里：prepareBodyOpt 已经持有解析好的 obj，注入与它的序列化合并成
+// 一次（见 injectConversationFieldsObj）。本函数保留给测试与独立调用方。
 func injectConversationFields(body []byte, convReqID string) []byte {
 	if len(body) == 0 || convReqID == "" {
 		return body
@@ -47,9 +46,94 @@ func injectConversationFields(body []byte, convReqID string) []byte {
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return body
 	}
+	if !injectConversationFieldsObj(obj, convReqID, "") {
+		return body
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// injectConversationFieldsObj 在已解析的 obj 上补会话轮级字段，返回是否改动。
+// convReqID 为空或没有可写的当前轮时不写轮级字段；traceID 为空时不补链路标注。
+// 两者都为空则完全不动（不写空值、不凭空造消息）。
+func injectConversationFieldsObj(obj map[string]any, convReqID, traceID string) bool {
+	if obj == nil {
+		return false
+	}
+	changed := false
+	if traceID != "" {
+		changed = stampHistoryTrace(obj, traceID) || changed
+	}
+	if convReqID != "" {
+		changed = stampCurrentTurn(obj, convReqID) || changed
+	}
+	return changed
+}
+
+// stampHistoryTrace 给历史 assistant / tool 消息补 traceId 与 tool 消息的 agent。
+//
+// 依据 2026-12-02 国际版 5.11.7 抓包（一轮带工具调用的真实 body，assistant 与 tool
+// 两条消息都是客户端**重放**的历史）：
+//
+//	assistant: conversationRequestId/messageId/stepSeq/model/requestModelId/
+//	           requestModelName/traceId/reasoning/tool_calls
+//	tool:      tool_call_id/conversationRequestId/messageId/stepSeq/agent/model/
+//	           requestModelId/requestModelName/traceId
+//
+// 其中**只有 traceId 与 tool 消息的 agent 是网关如实知道的**：
+//   - traceId 是会话级常量（同会话所有消息同值，见 sessionTraceID），重放历史时照样成立；
+//   - agent 恒为 `cli`（客户端常量表），与消息属于哪一轮无关。
+//
+// 其余字段一律不补：messageId / conversationRequestId / stepSeq / model /
+// requestModelId 都是**产出那条消息的那一轮**的事实，网关按请求处理、不留历史，
+// 编一个对不上的值比缺失更容易被关联分析抓出来（同本文件头部「不伪造」的边界）。
+//
+// 客户端自带同名字段的原样保留（OpenAI 兼容网关转发官方 body 的场景）。
+func stampHistoryTrace(obj map[string]any, traceID string) bool {
 	msgs, ok := obj["messages"].([]any)
 	if !ok || len(msgs) == 0 {
-		return body
+		return false
+	}
+	changed := false
+	for i, raw := range msgs {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := m["role"].(string)
+		switch strings.ToLower(role) {
+		case "assistant", "tool":
+		default:
+			continue
+		}
+		if v, _ := m["traceId"].(string); v == "" {
+			m["traceId"] = traceID
+			changed = true
+		}
+		// 真机只有 user 与 tool 带 agent（assistant 没有），故只给 tool 补。
+		if strings.EqualFold(role, "tool") {
+			if v, _ := m["agent"].(string); v == "" {
+				m["agent"] = agentCLI
+				changed = true
+			}
+		}
+		msgs[i] = m
+	}
+	if changed {
+		obj["messages"] = msgs
+	}
+	return changed
+}
+
+// stampCurrentTurn 给当前轮（最后一条 user 消息）补 conversationRequestId /
+// startsNewUserRequest / agent。
+func stampCurrentTurn(obj map[string]any, convReqID string) bool {
+	msgs, ok := obj["messages"].([]any)
+	if !ok || len(msgs) == 0 {
+		return false
 	}
 	// 找最后一条 user 消息：它就是「当前轮」的起点（官方 startsNewUserRequest 语义）。
 	idx := -1
@@ -64,15 +148,15 @@ func injectConversationFields(body []byte, convReqID string) []byte {
 		}
 	}
 	if idx < 0 {
-		return body
+		return false
 	}
 	cur, ok := msgs[idx].(map[string]any)
 	if !ok {
-		return body
+		return false
 	}
 	// 客户端若已自带（OpenAI 兼容网关转发官方 body 的场景）→ 原值优先，不覆盖。
 	if v, _ := cur["conversationRequestId"].(string); v != "" {
-		return body
+		return false
 	}
 	cur["conversationRequestId"] = convReqID
 	cur["startsNewUserRequest"] = true
@@ -81,9 +165,5 @@ func injectConversationFields(body []byte, convReqID string) []byte {
 	}
 	msgs[idx] = cur
 	obj["messages"] = msgs
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return body
-	}
-	return out
+	return true
 }

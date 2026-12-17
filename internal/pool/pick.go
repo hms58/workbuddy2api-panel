@@ -40,21 +40,36 @@ func (p *Pool) PickExcludingForRealm(tried map[string]bool, reqModel, realm stri
 	return p.pick(tried, reqModel, realm)
 }
 
+// PickExcludingForRealmCost 媒体派发选号：同 PickExcludingForRealm，但候选还须满足
+// 「余额 − 本次预估 cost ≥ 该号保留线」（免费档 / 余额未知 / 保留线 0 不拦）。
+// 上游 hub 96085081f：账户级 reserveBlocked 只比「当前余额」，一条 103 积分的视频
+// 能把余额 150、保留线 100 的号一次打到 47。
+func (p *Pool) PickExcludingForRealmCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
+	return p.pickCost(tried, reqModel, realm, cost)
+}
+
 // pick 在 healthy 候选集中按权重加权随机选出账号，并记录 lastUsed（防并发撞号）。
 // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效）。
 // realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域）。
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
+	return p.pickCost(tried, reqModel, realm, 0)
+}
+
+// pickCost 是 pick 的实现；cost > 0 时叠加「扣完本次预估不跌破保留线」的候选过滤。
+func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
 	// 不健康 / 在途占满 / 保留积分停牌：都不接单（判据统一在 Pool.selectable；
 	// reqModel 非空时用 healthyForModel 口径）。
-	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectable(e, now, reqModel) }
+	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectable(e, now, reqModel, false) }
 	// floorBlocked 积分保底拦截判定（实现在 floorBlockedForRealmModel，与粘性路径共用）：
 	// 触底 + 收费（本地实测台账 或 上游目录倍率）即拦；免费/未知倍率不受限。
 	floorBlocked := func(e *entry) bool { return p.floorBlockedForRealmModel(e, reqModel, realm, now) }
 	var cands []*entry
+	// exclusiveHeld 只因为「模型免费号调不通」被挡下的号（见下方 relaxation）。
+	var exclusiveHeld []*entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
 			continue
@@ -69,12 +84,24 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		if floorBlocked(e) {
 			continue // 积分保底：触底号不接实测收费模型（tier 0/1 不受限）
 		}
+		if p.exclusiveBlockedForRealmModel(e, reqModel, realm) {
+			exclusiveHeld = append(exclusiveHeld, e)
+			continue // 模型免费号调不通：已知免费的号不接这一单
+		}
+		if p.mediaReserveBlocked(e, reqModel, cost) {
+			continue // 本次扣完会跌破保留线：媒体派发前的硬下限
+		}
 		cands = append(cands, e)
+	}
+	// 池里只剩「已知免费」的号：放行。宁可撞一次 11158（随后进模型级负缓存），
+	// 也好过把「有号但都没订阅」变成「无号可用」。
+	if len(cands) == 0 && len(exclusiveHeld) > 0 {
+		cands = exclusiveHeld
 	}
 	if len(cands) == 0 {
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel)
+		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel, cost)
 	}
 	// 账号优先级（issue #62）：配了优先级的号构成「先烧层」，层内有号可用时其余号一律
 	// 不接单——「优先消耗某个账号的余额」是一条硬语义，加权排序做不到（排序只改抽签
@@ -151,8 +178,30 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	for _, e := range cands {
 		ti, ci := costTier(e)
 		if ti == bestTier {
-			ws = append(ws, weighted{e: e, w: p.routingWeightOf(e, maxCredits, now), tier: ti, cost1k: ci})
+			ws = append(ws, weighted{e: e, tier: ti, cost1k: ci})
 		}
+	}
+	// 窗口用量调度（issue #112）：按 (账号, 模型) 在本窗口内已花的 token 反比降权，
+	// 权重 /= 1 + used/mean。分母取**同层均值**而不是固定阈值：量纲自洽，换池子规模、
+	// 换模型倍率都不用调参；全员 0 用量时除数恒 1，行为与旧版逐字节一致。
+	// 两处都要套（top5 排序 + 实际抽签），否则 penalty 只影响谁进短名单、不影响抽签概率。
+	// 只降权不排除——本功能是「打散热点」，不是限流；保底/优先级/占比的硬语义不受影响。
+	// shortcut: 翻滚窗口（从窗口内首次记账起算），不是滑动窗口——跨窗口边界的最初
+	// 一段会短暂少算用量；要精确滑窗得存每秒桶，收益不值得这份复杂度。
+	var uctx usageCtx
+	if p.balanceWindow > 0 {
+		uctx = usageCtx{model: reqModel, n: len(ws)}
+		for _, w := range ws {
+			uctx.sum += w.e.windowTokens(reqModel, p.balanceWindow, now)
+		}
+	}
+	latEntries := make([]*entry, len(ws))
+	for i := range ws {
+		latEntries[i] = ws[i].e
+	}
+	latRef := latencyRefLocked(latEntries)
+	for i := range ws {
+		ws[i].w = p.routingWeightOf(ws[i].e, maxCredits, now, latRef) / p.usageDiv(ws[i].e, uctx, now)
 	}
 	// 等权重洗牌：仅当存在权重相等且候选数超过 top5 时，才对 ws 做 Fisher-Yates
 	// 洗牌（且**不消耗 p.randInt64N 注入源**，避免改变 pickWeighted 的确定性语义，
@@ -208,6 +257,14 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 本函数（写锁），每个进入者都把 lastUsed 置为 now —— 于是同一瞬间的第 2..N 个
 	// 进入者看到前一个账号 lastUsed==now（距今 0 < minPickGap），被自然挤向其他账号。
 	// 关键：lastUsed 在锁内赋值，使时间窗口判定在并发下可重入。
+	// 选号策略（见 strategy.go）：weighted 返回 nil 继续走下面的既有加权随机路径；
+	// 轮询/顺序耗尽在 **candsAll**（不受 top5 截断）上选，否则环只有 5 个号，
+	// 「用完一个再用下一个」对第 6 个号永远不成立。
+	if e == nil {
+		if picked := p.pickByStrategyLocked(candsAll, reqModel, realm, now); picked != nil {
+			e = picked
+		}
+	}
 	if e == nil {
 		eligible := make([]*entry, 0, len(cands))
 		for _, c := range cands {
@@ -227,7 +284,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 				}
 			}
 		} else {
-			e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集
+			e = p.pickWeighted(eligible, uctx) // eligible 保序 = top5 降序子集
 		}
 	}
 	if explored {
@@ -299,6 +356,28 @@ func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time
 	return v > p.creditFloorMaxRate
 }
 
+// exclusiveBlockedForRealmModel 该号是否因为「这个模型免费号调不通」而不该接这一单。
+//
+// 判据只有一条：目录里的 modelTiers 给了 accessMode=exclusive（海外 Pro Only 的机器可读
+// 口径），且这个号的付费状态**已知为免费**。付费状态不知道就放行——缺数据不能变成「把
+// 能用的号排掉」，宁可按现状打一次上游（撞 11158 后进模型级负缓存）。
+//
+// 粘性路径不受这条约束：绑定的号如果调不通，11158 的确定性负缓存会让下一次 Resolve
+// 换号，代价是多一次失败请求，不影响正确性。
+func (p *Pool) exclusiveBlockedForRealmModel(e *entry, model, realm string) bool {
+	if p.exclusiveModelOf == nil || p.exclusivePaidOf == nil || model == "" {
+		return false
+	}
+	if realm == "" {
+		realm = e.a.Realm()
+	}
+	if !p.exclusiveModelOf(realm, model) {
+		return false
+	}
+	paid, known := p.exclusivePaidOf(e.a.UID)
+	return known && !paid
+}
+
 // pickEarliestExpiryLocked 全冷却兜底：在非禁用的软冷却/熔断账号中选截止最早的一个。
 // 分级：disabled 永不参与；CoolHard（余额耗尽，等签到的号）同样排除——调了必 402，浪费轮换并产生噪音日志；
 // CoolSoft 与熔断号允许参与（可能已恢复，失败成本仅一轮换）。
@@ -308,7 +387,7 @@ func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time
 // 这里，若兜底不看保底，触底号会被「捞回来」继续接收费模型——表现为同一条
 // floor WARN 反复刷同一个号（实测：credits=1 < floor=150 仍持续中选）。
 // 兜底是**最后一道**选号路径，保底在它之前挡不住就等于没挡。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string) *auth.Auth {
+func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string, cost float64) *auth.Auth {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
@@ -319,6 +398,9 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		}
 		if e.disabled || e.paused {
 			continue // 禁用/暂停选号的账号永不参与兜底
+		}
+		if e.modelCooled(now, model) {
+			continue // 兜底也不能绕过模型冷却或手动模型停牌。
 		}
 		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
 			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
@@ -333,8 +415,14 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		// 是按 reserve 判「不可服务」的，会出现 healthz 报不可用、真请求却还能选到的
 		// 口径裂缝）。免费档豁免复用 reserveBlocked 的 modelFree 口径（modelFreeOf 查
 		// 上游目录倍率 == 0），保证余额见底的号最后一点额度仍能服务于免费模型。
-		if p.reserveBlocked(e, p.modelFreeOf(e, model)) {
+		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
 			continue
+		}
+		if p.mediaReserveBlocked(e, model, cost) {
+			continue // 媒体派发前的硬下限：落完本次预估会跌破保留线的号，兜底也不捞
+		}
+		if p.dailyCapped(e, now) {
+			continue // 当日预算用完：兜底是最后一道选号路径，同 reserve/floor 口径不能把它捞回来
 		}
 		if p.inFlightFull(e) {
 			continue
@@ -371,6 +459,27 @@ func (p *Pool) inFlightFull(e *entry) bool {
 	return e.inFlight.Load() >= int64(limit)
 }
 
+// usageCtx 一次 pick 的窗口用量归一上下文（同一成本层内的均值口径）。
+// sum = 层内 token 用量总和，n = 层内账号数；sum 为 0 表示本层本窗口无用量账。
+type usageCtx struct {
+	model string
+	sum   int64
+	n     int
+}
+
+// usageDiv 窗口用量降权除数 = 1 + used/mean（mean = sum/n）。调用方用**除**：权重
+// 除以它即「用得越多权重越低」。未开启调度或本层零用量时恒 1（恒等元，权重与旧版
+// 逐字节一致）。
+// shortcut: 只降权不排除——极端热点（用量远超同层）权重会趋近 0 但永不为 0，
+// 需要硬隔离请用账号优先级/占比。调用方必须已持有 p.mu。
+func (p *Pool) usageDiv(e *entry, u usageCtx, now time.Time) float64 {
+	if u.sum <= 0 || u.n <= 0 {
+		return 1
+	}
+	used := float64(e.windowTokens(u.model, p.balanceWindow, now))
+	return 1 + used*float64(u.n)/float64(u.sum)
+}
+
 // minPickGap 防并发撞号窗口：同一账号在该窗口内不重复被选中（除非 top5 全部刚被用过）。
 // 生产默认 100ms；纯加权分布测试可临时置 0 关闭防撞号。
 var minPickGap = 100 * time.Millisecond
@@ -385,14 +494,15 @@ var minPickGap = 100 * time.Millisecond
 // credits 全 0 时仍按 idleWeight 加权（不退化均匀随机）。
 // 权重为浮点，用 int64 定点（×1e6）抽签可保持确定性随机源注入（randInt64N 语义不变）。
 // 随机源优先用 p.randInt64N（仅供测试注入确定性），nil 时回退 math/rand/v2 全局源。
-func (p *Pool) pickWeighted(cands []*entry) *entry {
+func (p *Pool) pickWeighted(cands []*entry, uctx usageCtx) *entry {
 	now := time.Now()
 	maxCredits := secondCredits(cands)
 	const scale = 1_000_000 // 定点放大：int64 累加权重大整数抽签
 	weights := make([]int64, len(cands))
 	var total int64
+	latRef := latencyRefLocked(cands)
 	for i, e := range cands {
-		w := p.routingWeightOf(e, maxCredits, now)
+		w := p.routingWeightOf(e, maxCredits, now, latRef) / p.usageDiv(e, uctx, now)
 		weights[i] = int64(w * scale)
 		total += weights[i]
 	}
@@ -416,7 +526,7 @@ func (p *Pool) pickWeighted(cands []*entry) *entry {
 
 // weightOf 计算单个账号的普通加权分值。
 func (p *Pool) weightOf(e *entry, maxCredits int64, now time.Time) float64 {
-	return p.weightOfScaled(e, maxCredits, now, 1)
+	return p.weightOfScaled(e, maxCredits, now, 1, 0)
 }
 
 // sentinelCredits 企业版「不限量」在池内的哨兵剩余量，与
@@ -445,7 +555,7 @@ func secondCredits(cands []*entry) int64 {
 
 // weightOfScaled 同 weightOf，但 credits 项乘 creditScale（1 = 原口径）。
 // 窗口内账号传 expiringCreditScale，把余额从主轴降为次轴（见该常量）。
-func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditScale float64) float64 {
+func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditScale float64, latencyRef float64) float64 {
 	w := 1.0
 	// 1. credits 比例 ×10（会计入 mid-credit 锚点，避免全员 0 时 credits 项为 0）。
 	// 超分母的余额钳到满权重。分母已排除哨兵，所以这里只可能命中企业「不限量」
@@ -474,6 +584,11 @@ func (p *Pool) weightOfScaled(e *entry, maxCredits int64, now time.Time, creditS
 	// 3.（原「成功率 ×3」因子已删，对齐上游 success-ema-review：errTotal 是终身
 	// 累计、只增不减，成功率 = successCount/(successCount+errTotal) 会让早期出过错
 	// 的号被永久压权且永不恢复；瞬时健康信号已由冷却/熔断/连败降权承接。）
+	//
+	// 4. 延迟乘数（20261127）。用**乘性**而非加性项：上面两项是"加分"，若在此处做
+	// 加法，余额差 10 倍带来的优势会直接淹没延迟信号；乘法按比例缩放，快号慢号
+	// 在各余额档位下都能维持相对差距。
+	w *= p.latencyFactor(e, latencyRef)
 	return w
 }
 
@@ -516,20 +631,27 @@ func (p *Pool) expiringUrgency(e *entry, now time.Time) float64 {
 
 // routingWeightOf 在普通账号权重上叠加紧迫度倍率。prefer_expiring=false 或账号无
 // 有效快过期批次时，结果与旧 weightOf 完全一致（不降权、不叠倍率）。
-func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time) float64 {
+//
+// 开启到期加权**永不低于关闭时的权重**——这是本函数的第一条不变量。梯度生效时
+// 余额项被压到 expiringCreditScale（credits 项 10 → 2），基础权重最多降到约 1/3.7；
+// 而窗口边缘的紧迫度只有 expiringUrgencyMin(1.5)，两者相乘 (1+2)×1.5=4.5 远低于
+// 原权重 (1+10)=11。结果就是「只要落在窗口最后 22% 里，开了比不开还差」——勾了
+// 「快过期积分优先」反而更少被选中。取 max 把它收口成「只加不减」的纯增益。
+func (p *Pool) routingWeightOf(e *entry, maxCredits int64, now time.Time, latencyRef float64) float64 {
+	normal := p.weightOfScaled(e, maxCredits, now, 1, latencyRef)
 	if !p.preferExpiring {
-		return p.weightOf(e, maxCredits, now)
+		return normal
 	}
 	u := p.expiringUrgency(e, now)
 	if u == 1 {
-		return p.weightOf(e, maxCredits, now)
+		return normal
 	}
 	// 未注入窗口（u 走固定倍率回退）= 兼容口径：只叠倍率、不降权，与旧实现逐字节一致。
-	scale := 1.0
-	if p.expiringWindow > 0 {
-		scale = expiringCreditScale // 梯度生效：紧迫度为主轴、余额为次轴
+	if p.expiringWindow <= 0 {
+		return normal * u
 	}
-	return p.weightOfScaled(e, maxCredits, now, scale) * u
+	// 梯度生效：紧迫度为主轴、余额为次轴（expiringCreditScale），但不低于基线。
+	return math.Max(normal, p.weightOfScaled(e, maxCredits, now, expiringCreditScale, latencyRef)*u)
 }
 
 // weightScale 权重定点放大：int64 累加后抽签，保持随机源注入（randInt64N）语义不变。

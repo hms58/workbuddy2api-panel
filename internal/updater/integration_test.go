@@ -14,7 +14,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,6 +31,10 @@ func TestMain(m *testing.M) {
 	}
 	os.Exit(m.Run())
 }
+
+// fixtureGraceMS 集成测试用的健康观察窗口（真值 8s，见 childGraceWindow）。
+// 缩到 400ms：这条用例要覆盖三条路径，8s 会让每个分支多等 8 秒。
+const fixtureGraceMS = 400
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -78,6 +84,12 @@ func TestInstallFixtureProcess(t *testing.T) {
 	}
 }
 
+// TestRestartFixtureProcess 被更新流程拉起的那一侧（新版本/回滚后的旧版本）。
+// 行为由 WB2API_UPDATE_FIXTURE_MODE 决定，对应三条要覆盖的路径：
+//
+//	healthy 活过观察窗口才退出 —— 只有这样健康检查才会放行、cleanup 才删备份
+//	crashes 立刻退出 —— 触发「启动即崩 → 回滚」（删刚跑过的 exe 的那条路径）
+//	broken  永远不会被拉起（压缩包里不是可执行文件）
 func TestRestartFixtureProcess(t *testing.T) {
 	dir := os.Getenv("WB2API_UPDATE_FIXTURE")
 	if dir == "" {
@@ -90,7 +102,16 @@ func TestRestartFixtureProcess(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "restarted.txt"), []byte(cwd+"\n"+strings.Join(os.Args[1:], "\n")), 0600); err != nil {
 		t.Fatal(err)
 	}
+	switch os.Getenv("WB2API_UPDATE_FIXTURE_MODE") {
+	case "healthy":
+		// 必须活过 childGrace（400ms）才算「新版本能跑」。
+		time.Sleep(2 * fixtureGraceMS * time.Millisecond)
+	case "crashes":
+		os.Exit(3)
+	}
 }
+
+var updateProcessTestMu sync.Mutex
 
 func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 	if !New("2026.10.22.1823", "", "", Settings{}).Status().CanInstall {
@@ -104,22 +125,40 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, broken := range []bool{false, true} {
-		t.Run(fmt.Sprintf("broken=%v", broken), func(t *testing.T) {
+	// 三条路径，各自确定性覆盖（旧版只有 broken false/true 两档，而 false 档因为
+	// 重启进程秒退，实际**一直在走回滚**——健康路径零覆盖，且回滚里的 Windows
+	// 句柄延迟释放没人测出来，表现为 ~30% 的「backup not removed」）。
+	//
+	//	healthy  新版本活过观察窗口 → cleanup 删备份、helper 被清理（真正的成功路径）
+	//	crashes  新版本起来后立刻退出 → 回滚（本次修的那条：删刚跑过的 exe 要重试）
+	//	broken   压缩包里根本不是可执行文件 → CreateProcess 失败 → 回滚
+	for _, mode := range []string{"healthy", "crashes", "broken"} {
+		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("WB2API_UPDATE_FIXTURE", dir)
-			target := filepath.Join(dir, "wb2api"+filepath.Ext(executable))
+			t.Setenv("WB2API_UPDATE_FIXTURE_MODE", mode)
+			// helper 是独立进程，观察窗口只能经环境变量注入（见 updater.childGrace）。
+			// 缩到 400ms：真值 8s 会让这条用例每个分支多等 8 秒。
+			t.Setenv("WB2API_UPDATE_GRACE_MS", strconv.Itoa(fixtureGraceMS))
+			target := filepath.Join(dir, "updater.test"+filepath.Ext(executable))
 			if err := os.WriteFile(target, original, 0700); err != nil {
 				t.Fatal(err)
 			}
 			var buf bytes.Buffer
 			zw := zip.NewWriter(&buf)
-			entry, err := zw.Create(filepath.Base(target))
+			// 发布包固定使用 wb2api 名称，不能用测试二进制的扩展名（Go 1.26 为 .test）。
+			binaryName := "wb2api"
+			if runtime.GOOS == "windows" {
+				binaryName += ".exe"
+			}
+			header := &zip.FileHeader{Name: binaryName, Method: zip.Deflate}
+			header.SetMode(0o700)
+			entry, err := zw.CreateHeader(header)
 			if err != nil {
 				t.Fatal(err)
 			}
 			next := original
-			if broken {
+			if mode == "broken" {
 				next = []byte("not an executable")
 			}
 			if _, err := entry.Write(next); err != nil {
@@ -131,10 +170,15 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, "release.zip"), buf.Bytes(), 0600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, target, "-test.run=^TestInstallFixtureProcess$", "-test.timeout=20s")
+
+			// 夹具进程：调 Install 排好 helper 后退出（helper 等它退出才替换文件）。
+			cmd := exec.Command(executable, "-test.run=^TestInstallFixtureProcess$", "-test.timeout=40s")
 			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"WB2API_UPDATE_FIXTURE="+dir,
+				"WB2API_UPDATE_FIXTURE_MODE="+mode,
+				"WB2API_UPDATE_GRACE_MS="+strconv.Itoa(fixtureGraceMS),
+			)
 			output, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("fixture: %v\n%s", err, output)
@@ -154,12 +198,22 @@ func TestInstallReplacesRestartsAndRecovers(t *testing.T) {
 				}
 				time.Sleep(25 * time.Millisecond)
 			}
+			// healthy 分支里重启出来的进程要活过观察窗口才算成功，它退出得比
+			// 「helper 被清掉」更晚；等它走完，否则 t.TempDir 的 RemoveAll 在
+			// Windows 上会因映像占用失败，把一条通过的用例变成失败。
+			if mode == "healthy" {
+				time.Sleep(3 * fixtureGraceMS * time.Millisecond)
+			}
 			got, err := os.ReadFile(target)
 			if err != nil || !bytes.Equal(got, original) {
 				t.Fatalf("installed/restored executable differs: %v", err)
 			}
 			if _, err := os.Stat(target + ".old"); !os.IsNotExist(err) {
 				t.Fatalf("backup not removed: %v", err)
+			}
+			leftovers, _ := filepath.Glob(filepath.Join(dir, ".wb2api-*"))
+			if len(leftovers) != 0 {
+				t.Fatalf("更新残留未清理: %v", leftovers)
 			}
 		})
 	}
